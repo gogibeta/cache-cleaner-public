@@ -817,6 +817,8 @@ class CacheClearEngine(private val appContext: Context) {
                 // Was handled (either skip or retry signal).
                 if (disabledResult) {
                     try { node.recycle() } catch (_: Exception) {}
+                    listener?.onLog("  [dbg] Clear-cache button disabled, already clean, skipping")
+                    completeAttempt(AttemptSignal.SKIPPED_CLEAN)
                     return@launch
                 }
                 // Calculation in progress — wait and re-check.
@@ -855,7 +857,33 @@ class CacheClearEngine(private val appContext: Context) {
             try { node.recycle() } catch (_: Exception) {}
             if (stillEnabled && isVivo()) {
                 listener?.onLog("  [dbg] button still enabled after click, trying gesture tap")
-                // Re-find the button and gesture-tap it.
+                // Re-find the button from a fresh root and gesture-tap it
+                // (vivo/OriginOS silently drops ACTION_CLICK).
+                val freshRoot = try {
+                    withContext(Dispatchers.Main) {
+                        CacheAccessService.instance?.rootInActiveWindow
+                    }
+                } catch (_: Exception) { null }
+                if (freshRoot != null) {
+                    try {
+                        val pkg = freshRoot.packageName?.toString() ?: ""
+                        val freshButton = findClearCacheButton(freshRoot, pkg)
+                        if (freshButton != null) {
+                            markHandled(freshButton)
+                            val tapped = try {
+                                gestureTap(freshButton)
+                            } catch (_: Exception) {
+                                false
+                            }
+                            listener?.onLog("  [dbg] gesture tap fallback result=$tapped")
+                            try { freshButton.recycle() } catch (_: Exception) {}
+                        } else {
+                            listener?.onLog("  [dbg] gesture tap fallback: button not re-found")
+                        }
+                    } finally {
+                        try { freshRoot.recycle() } catch (_: Exception) {}
+                    }
+                }
                 // (The dialog watchdog below will complete the attempt.)
             }
             // Fire-and-forget like the reference: a confirmation dialog may
