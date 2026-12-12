@@ -580,6 +580,7 @@ class CacheClearEngine(private val appContext: Context) {
     }
 
     private fun openAppDetails(pkg: String, epoch: Int) {
+        android.util.Log.d("CCTime", "open $pkg ${SystemClock.uptimeMillis()}")
         // Flags mirror the reference exactly: NEW_TASK | CLEAR_TOP |
         // EXCLUDE_FROM_RECENTS | NO_HISTORY (1417707520). CLEAR_TOP is
         // essential: without it, consecutive opens for different packages
@@ -948,6 +949,7 @@ class CacheClearEngine(private val appContext: Context) {
                 // own window-state-changed event drives the next stage.
                 // The storage-open watchdog (below) catches the case where
                 // the click "succeeded" but the screen never appears.
+                android.util.Log.d("CCTime", "storageClick $targetPkg ${SystemClock.uptimeMillis()} scrolls=$scrollTries")
                 storageClickTime = SystemClock.uptimeMillis()
                 storageScreenSeen = false
                 advanceStage(Stage.WAIT_STORAGE)
@@ -1232,6 +1234,7 @@ class CacheClearEngine(private val appContext: Context) {
             // before a slow dialog appeared, leaving it unconfirmed (cache
             // not cleared) and blocking the next package.
             clearCacheClicked = true
+            android.util.Log.d("CCTime", "clearClick $targetPkg ${SystemClock.uptimeMillis()}")
             advanceStage(Stage.WAIT_DIALOG)
             var dialogDeadline =
                 SystemClock.uptimeMillis() + AutomationPolicy.dialogWatchdogMs(turbo)
@@ -1460,6 +1463,7 @@ class CacheClearEngine(private val appContext: Context) {
      * the next package's signal.
      */
     private fun completeAttempt(signal: AttemptSignal, epoch: Int) {
+        android.util.Log.d("CCTime", "done $signal $targetPkg ${SystemClock.uptimeMillis()}")
         if (!attemptGate.isCurrent(epoch)) return
         val s = attemptSignal ?: return
         if (!s.isCompleted) s.complete(signal)
