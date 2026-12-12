@@ -871,6 +871,7 @@ class CacheClearEngine(private val appContext: Context) {
         // the Storage row itself, other App-info rows, or the target app's
         // label. Without evidence, wait (events + polling) instead of
         // clicking the wrong screen or failing STORAGE_MISSING at once.
+        android.util.Log.d("CacheCleaner", "appInfo pkg=$targetPkg storage=${storage != null} direct=${direct != null}")
         val evidence = storage != null || hasAppInfoEvidence(root, eventPkg) ||
             targetLabelPresent(root)
         if (!evidence) return
@@ -1455,6 +1456,7 @@ class CacheClearEngine(private val appContext: Context) {
      * the next package's signal.
      */
     private fun completeAttempt(signal: AttemptSignal, epoch: Int) {
+        android.util.Log.d("CacheCleaner", "complete $signal pkg=$targetPkg stage=$stage scrollTries=$scrollTries")
         if (!attemptGate.isCurrent(epoch)) return
         val s = attemptSignal ?: return
         if (!s.isCompleted) s.complete(signal)
