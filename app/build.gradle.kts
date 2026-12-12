@@ -13,8 +13,8 @@ android {
         applicationId = "com.cachecleaner.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 5
+        versionName = "1.4"
 
         // Keep only English strings: drops all other locales' resources.
         resourceConfigurations += "en"

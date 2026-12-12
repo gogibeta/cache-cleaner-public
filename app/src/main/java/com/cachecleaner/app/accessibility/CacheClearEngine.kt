@@ -153,6 +153,8 @@ class CacheClearEngine(private val appContext: Context) {
     private var attemptSignal: CompletableDeferred<AttemptSignal>? = null
     private var clearCacheClicked = false
     private var scrollTries = 0
+    private var lastScrollTimeMs = 0L
+    private var appInfoEvidenceSinceMs = 0L
     /**
      * Epoch gate separating attempts: async work (clicks, watchdogs,
      * pollers) captures its attempt epoch and must not click or complete a
@@ -502,6 +504,8 @@ class CacheClearEngine(private val appContext: Context) {
             stage = Stage.WAIT_APP_INFO
             clearCacheClicked = false
             scrollTries = 0
+            lastScrollTimeMs = 0L
+            appInfoEvidenceSinceMs = 0L
             storageScreenSeen = false
             appInfoActionStarted = false
             clearCacheActionStarted = false
@@ -879,13 +883,30 @@ class CacheClearEngine(private val appContext: Context) {
             return
         }
         if (storage == null) {
-            // Not visible yet: scroll the App info list like the
-            // reference's scroll handler, then give up after MAX_SCROLLS.
-            if (scrollTries < MAX_SCROLLS && tryScrollForward(root)) {
-                scrollTries++
-                return
+            // Not visible yet: the Storage row is below the fold on many
+            // App-info screens. Scroll, but pace the attempts: the poller
+            // fires every 50-100 ms and the list needs time to actually
+            // move and re-layout. Burning all scroll tries in ~500 ms
+            // (the old behavior) failed apps whose row was simply lower.
+            val now = SystemClock.uptimeMillis()
+            if (appInfoEvidenceSinceMs == 0L) appInfoEvidenceSinceMs = now
+            if (scrollTries < MAX_SCROLLS &&
+                now - lastScrollTimeMs >= SCROLL_INTERVAL_MS
+            ) {
+                lastScrollTimeMs = now
+                if (tryScrollForward(root)) {
+                    scrollTries++
+                    return
+                }
             }
-            completeAttempt(AttemptSignal.STORAGE_MISSING, epoch)
+            // Only fail on sustained evidence: App info is recognizably
+            // here, we scrolled as far as we can, and the row still does
+            // not exist. Otherwise keep waiting for events/polling.
+            if (now - appInfoEvidenceSinceMs >= MISSING_EVIDENCE_MS &&
+                scrollTries >= MAX_SCROLLS
+            ) {
+                completeAttempt(AttemptSignal.STORAGE_MISSING, epoch)
+            }
             return
         }
         appInfoActionStarted = true
@@ -1884,7 +1905,13 @@ class CacheClearEngine(private val appContext: Context) {
         )
 
         /** Max scroll attempts looking for the Storage row. */
-        private const val MAX_SCROLLS = 5
+        private const val MAX_SCROLLS = 12
+
+        /** Minimum spacing between App-info scroll attempts. */
+        private const val SCROLL_INTERVAL_MS = 300L
+
+        /** Sustained App-info evidence before STORAGE_MISSING. */
+        private const val MISSING_EVIDENCE_MS = 2500L
 
         /** Cap on node-tree walks on the main thread (ANR guard). */
         private const val MAX_NODES_VISITED = 1500
