@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -26,6 +27,12 @@ class MainActivity : ComponentActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Edge-to-edge is enforced at targetSdk 35+; opt in explicitly so
+        // insets are handled by Compose Scaffold on every version.
+        // Predictive back is left at the platform default (no custom back
+        // handling to migrate), and orientation is not locked (large-screen
+        // rules at targetSdk 36 ignore orientation locks anyway).
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         FileLogger.log("ui", "MainActivity.onCreate")
         if (Build.VERSION.SDK_INT >= 33) {

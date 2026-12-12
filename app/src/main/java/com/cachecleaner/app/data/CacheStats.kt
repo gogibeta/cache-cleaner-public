@@ -7,7 +7,10 @@ import android.os.Build
 
 /**
  * Per-package cache size via StorageStatsManager, mirroring the reference
- * (XCleaner 2.6 `C2660f.a`: `queryStatsForUid(storageUuid, uid).cacheBytes`).
+ * (XCleaner 2.6 `C2660f.a`: `queryStatsForUid(storageUuid, uid)`), with one
+ * correction: internal cacheBytes PLUS externalCacheBytes, matching what
+ * system Settings shows as "Cache". cacheBytes alone undercounts apps
+ * with external (SD-card / emulated external) cache.
  *
  * Requires usage access (PACKAGE_USAGE_STATS app-op); returns 0 without it.
  */
@@ -26,7 +29,9 @@ class CacheStats(private val context: Context) {
                 pm.getApplicationInfo(packageName, 0)
             }
             val ssm = context.getSystemService(Context.STORAGE_STATS_SERVICE) as StorageStatsManager
-            ssm.queryStatsForUid(ai.storageUuid, ai.uid).cacheBytes
+            val stats = ssm.queryStatsForUid(ai.storageUuid, ai.uid)
+            (stats.cacheBytes.coerceAtLeast(0L) +
+                stats.externalCacheBytes.coerceAtLeast(0L))
         } catch (_: Exception) {
             0L
         }

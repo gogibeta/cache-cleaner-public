@@ -27,6 +27,8 @@ data class AppEntry(
     val isRunning: Boolean,
     /** Cached data reported by StorageStatsManager, in bytes. Best-effort. */
     val cacheBytes: Long,
+    /** Owning uid; shared-uid packages report the same shared cache. */
+    val uid: Int,
     val lastUsed: Long
     // NOTE: no icon field on purpose. Icons are loaded lazily per visible
     // row through IconCache (see HomeScreen's AppIcon): loading every
@@ -105,6 +107,7 @@ class AppRepository(private val context: Context) {
      * - this app, the default launcher, the active keyboard
      * - [AutoWhitelist.SYSTEM_PACKAGES]
      * - user-whitelisted packages
+     * - system apps (FLAG_SYSTEM) when [includeSystemApps] is false
      * - packages still recorded as MIUI-invalid (stop attempt failed and no
      *   usage since the last stop run rehabilitated them)
      * - apps whose cache is below [cacheThresholdBytes] (only when usage
@@ -121,7 +124,11 @@ class AppRepository(private val context: Context) {
      * Per-app cache bytes come from StorageStatsManager (like XCleaner's
      * `queryStatsForUid(...).cacheBytes`); requires usage access, else 0.
      */
-    suspend fun loadApps(userWhitelist: Set<String>, cacheThresholdBytes: Long): List<AppEntry> {
+    suspend fun loadApps(
+        userWhitelist: Set<String>,
+        cacheThresholdBytes: Long,
+        includeSystemApps: Boolean = true
+    ): List<AppEntry> {
         val selfPkg = context.packageName
         val launcherPkg = defaultLauncherPackage()
         val keyboardPkg = activeKeyboardPackage()
@@ -132,8 +139,6 @@ class AppRepository(private val context: Context) {
         exclusions += launcherPkg
         exclusions += keyboardPkg
         exclusions += userWhitelist
-
-        val prefs = PrefsStore(context)
 
         // ---- installed apps (mirrors C2674f.d) ----
         val installed: List<ApplicationInfo> = try {
@@ -193,11 +198,27 @@ class AppRepository(private val context: Context) {
         // Queried in parallel, bounded: the sequential version issued one
         // StorageStatsManager binder call per package, and a single slow UID
         // stalled the whole list behind it (runs 94/95, 2026-09-29).
+        // Only packages that can actually be listed are queried: excluded,
+        // safety-listed, disabled, non-launchable and (when the toggle is
+        // off) system packages would be discarded below anyway, and each
+        // query is a binder IPC.
+        val candidatePkgs = installed.mapNotNull { ai ->
+            val pkg = ai.packageName ?: return@mapNotNull null
+            if (pkg.isEmpty() || pkg in exclusions ||
+                pkg in AutoWhitelist.SYSTEM_PACKAGES || !ai.enabled ||
+                !hasLaunchIntent(pkg) ||
+                !AppListPolicy.shouldInclude(ai.flags, includeSystemApps)
+            ) {
+                null
+            } else {
+                pkg
+            }
+        }.distinct()
         val cacheByPkg = mutableMapOf<String, Long>()
         if (hasUsageAccess()) {
             val stats = CacheStats(context)
             val results = coroutineScope {
-                allPkgs.map { pkg ->
+                candidatePkgs.map { pkg ->
                     async(parallelIO) {
                         val bytes = try {
                             stats.cacheBytes(pkg)
@@ -237,13 +258,21 @@ class AppRepository(private val context: Context) {
         // isRunning additionally requires a live process (see below); the
         // FLAG_STOPPED-only filter is the reference's candidate set.
         val out = ArrayList<AppEntry>(installed.size)
+        val seenPkgs = HashSet<String>()
         for (ai in installed) {
             try {
                 val pkg = ai.packageName ?: continue
                 if (pkg.isEmpty()) continue
+                // getInstalledApplications can return a package more than
+                // once (e.g. multi-user profiles); the UI keys rows by
+                // package name, so duplicates would crash the list.
+                if (!seenPkgs.add(pkg)) continue
                 if (pkg in exclusions) continue
                 if (pkg in AutoWhitelist.SYSTEM_PACKAGES) continue
                 if (!ai.enabled) continue
+                // "Include system apps" toggle: hide FLAG_SYSTEM entries
+                // entirely when off (default on = historical behavior).
+                if (!AppListPolicy.shouldInclude(ai.flags, includeSystemApps)) continue
                 // Launchable only, as before (the list came from a launcher
                 // query); the reference additionally requires this.
                 if (!hasLaunchIntent(pkg)) continue
@@ -255,7 +284,7 @@ class AppRepository(private val context: Context) {
                 }
                 // No eager icon load here: icons arrive lazily per visible
                 // row via IconCache (see HomeScreen's AppIcon).
-                val isSystem = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                val isSystem = AppListPolicy.isSystemApp(ai.flags)
                 // isRunning: FLAG_STOPPED-clear candidate AND (recent
                 // foreground event if usage access is available). FLAG_STOPPED
                 // alone falsely marks dead apps as running; the foreground
@@ -271,7 +300,10 @@ class AppRepository(private val context: Context) {
                 // access); otherwise every app reports 0 and the filter
                 // would hide the whole list.
                 val cacheBytes = cacheByPkg[pkg] ?: 0L
-                if (hasUsage && cacheBytes < cacheThresholdBytes) continue
+                if (!AppListPolicy.meetsCacheThreshold(
+                        cacheBytes, cacheThresholdBytes, hasUsage
+                    )
+                ) continue
 
                 out += AppEntry(
                     packageName = pkg,
@@ -279,17 +311,15 @@ class AppRepository(private val context: Context) {
                     isSystem = isSystem,
                     isRunning = isRunning,
                     cacheBytes = cacheBytes,
+                    uid = ai.uid,
                     lastUsed = lastUsedByPkg[pkg] ?: 0L
                 )
             } catch (_: Exception) {
                 // Skip one bad entry, never fail the whole list.
             }
         }
-        // Biggest cache first (the most junk on top), then alphabetically.
-        return out.sortedWith(
-            compareByDescending<AppEntry> { it.cacheBytes }
-                .thenBy { it.label.lowercase() }
-        )
+        // Biggest exact cache first, then alphabetically.
+        return AppListPolicy.sortByCacheDesc(out, { it.cacheBytes }, { it.label })
     }
 
     private fun defaultLauncherPackage(): String {

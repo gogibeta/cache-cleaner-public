@@ -20,6 +20,8 @@ class PrefsStore(private val context: Context) {
     companion object {
         private val KEY_WHITELIST = stringSetPreferencesKey("whitelist")
         private val KEY_TURBO = booleanPreferencesKey("turbo")
+        private val KEY_INCLUDE_SYSTEM_APPS = booleanPreferencesKey("include_system_apps")
+        private val KEY_A11Y_DISCLOSURE = booleanPreferencesKey("a11y_disclosure_accepted")
         private val KEY_LAST_STOPPED = longPreferencesKey("last_stopped_time")
 
         /**
@@ -46,6 +48,30 @@ class PrefsStore(private val context: Context) {
 
     val turbo: Flow<Boolean> =
         context.prefs.data.map { it[KEY_TURBO] ?: true }
+
+    /**
+     * Whether launchable system apps appear in the list. Defaults to true,
+     * preserving the historical behavior (system apps were always listed);
+     * turning it off hides FLAG_SYSTEM entries entirely.
+     */
+    val includeSystemApps: Flow<Boolean> =
+        context.prefs.data.map { it[KEY_INCLUDE_SYSTEM_APPS] ?: true }
+
+    suspend fun setIncludeSystemApps(enabled: Boolean) {
+        context.prefs.edit { it[KEY_INCLUDE_SYSTEM_APPS] = enabled }
+    }
+
+    /**
+     * Whether the user agreed to the prominent accessibility disclosure.
+     * Reset when the service is later disabled, so the disclosure is shown
+     * again before re-enabling (Play prominent-disclosure requirement).
+     */
+    val a11yDisclosureAccepted: Flow<Boolean> =
+        context.prefs.data.map { it[KEY_A11Y_DISCLOSURE] ?: false }
+
+    suspend fun setA11yDisclosureAccepted(accepted: Boolean) {
+        context.prefs.edit { it[KEY_A11Y_DISCLOSURE] = accepted }
+    }
 
     /**
      * Minimum cache bytes for an app to appear in the list.

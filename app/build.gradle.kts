@@ -6,15 +6,15 @@ plugins {
 
 android {
     namespace = "com.cachecleaner.app"
-    compileSdk = 35
+    compileSdk = 36
     buildToolsVersion = "35.0.0"
 
     defaultConfig {
         applicationId = "com.cachecleaner.app"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 1
-        versionName = "1.0-diag"
+        targetSdk = 36
+        versionCode = 2
+        versionName = "1.1"
 
         // Keep only English strings: drops all other locales' resources.
         resourceConfigurations += "en"
@@ -61,6 +61,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     packaging {
         resources {

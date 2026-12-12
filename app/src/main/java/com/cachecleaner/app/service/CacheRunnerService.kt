@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -59,11 +60,21 @@ class CacheRunnerService : Service() {
             }
         }
 
+        /**
+         * Cancels the current run directly instead of startService():
+         * while Settings is foreground our app is in the background, where
+         * startService() is illegal on Android 12+ and the cancel silently
+         * did nothing. Stopping the service triggers onDestroy, which also
+         * cancels the engine.
+         */
         fun cancel(context: Context) {
             try {
-                context.startService(
-                    Intent(context, CacheRunnerService::class.java).apply { action = ACTION_CANCEL }
-                )
+                CacheClearEngineHolder.engine?.cancel()
+            } catch (_: Exception) {
+            }
+            RunProgress.clear()
+            try {
+                context.stopService(Intent(context, CacheRunnerService::class.java))
             } catch (_: Exception) {
             }
         }
@@ -71,6 +82,14 @@ class CacheRunnerService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var engine: CacheClearEngine? = null
+
+    /**
+     * Identifies the run this service instance is hosting. A stale
+     * onFinished (cancelled run finishing late, previous service instance)
+     * must not clear the new run's progress, press Back, or stopSelf() the
+     * service hosting the new run.
+     */
+    private var currentRunId = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -86,6 +105,7 @@ class CacheRunnerService : Service() {
         )
         when (intent?.action) {
             ACTION_CANCEL -> {
+                currentRunId++
                 engine?.cancel()
                 RunProgress.clear()
                 stopSelf()
@@ -107,6 +127,12 @@ class CacheRunnerService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                if (CacheClearEngineHolder.engine?.running == true) {
+                    // A run is already in flight: never swap its listener
+                    // or queue out from under it.
+                    FileLogger.log("service", "start ignored, run already in progress")
+                    return START_NOT_STICKY
+                }
                 startAsForeground(getString(R.string.notif_starting))
                 beginRun(packages, turbo)
             }
@@ -118,6 +144,7 @@ class CacheRunnerService : Service() {
         val eng = CacheClearEngineHolder.engine
             ?: CacheClearEngine(applicationContext).also { CacheClearEngineHolder.engine = it }
         engine = eng
+        val runId = ++currentRunId
         eng.start(packages, turbo, object : CacheClearEngine.Listener {
             override fun onLog(line: String) {
                 RunLog.append(line)
@@ -128,6 +155,10 @@ class CacheRunnerService : Service() {
             }
 
             override fun onFinished(result: CacheClearEngine.RunResult) {
+                if (runId != currentRunId) {
+                    FileLogger.log("service", "stale onFinished ignored", data = mapOf("run" to runId.toString()))
+                    return
+                }
                 // Run over: drop the progress overlay.
                 RunProgress.clear()
                 scope.launch {
@@ -176,6 +207,10 @@ class CacheRunnerService : Service() {
                     try {
                         kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
                             kotlinx.coroutines.delay(800) // let the last OK click land
+                            // A new run may have started during the delay:
+                            // pressing Back / launching MainActivity now
+                            // would interrupt its Settings flow.
+                            if (runId != currentRunId) return@withContext
                             val svc = CacheAccessService.instance
                             if (svc != null) {
                                 svc.pressBack()
@@ -196,13 +231,17 @@ class CacheRunnerService : Service() {
                     } catch (e: Exception) {
                         FileLogger.logException("service", "return-to-app", e)
                     }
-                    // Keep the summary visible briefly, then stop.
+                    // Keep the summary visible briefly, then stop — unless
+                    // a new run started in the meantime (second run right
+                    // after the first): stopping now would kill its service.
                     try {
                         kotlinx.coroutines.delay(4000)
                     } catch (_: Exception) {
                     }
-                    engine = null
-                    stopSelf()
+                    if (runId == currentRunId) {
+                        engine = null
+                        stopSelf()
+                    }
                 }
             }
         })
@@ -259,9 +298,14 @@ class CacheRunnerService : Service() {
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val cancelIntent = PendingIntent.getService(
+        // Broadcast, not getService: starting a service from the
+        // notification while backgrounded is restricted on Android 12+,
+        // which made notification Cancel silently do nothing.
+        val cancelIntent = PendingIntent.getBroadcast(
             this, 1,
-            Intent(this, CacheRunnerService::class.java).apply { action = ACTION_CANCEL },
+            Intent(this, CancelRunReceiver::class.java).apply {
+                action = ACTION_CANCEL
+            },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -348,6 +392,15 @@ object RunLog {
     var version: Long = 0
         private set
 
+    /**
+     * Monotonic count of finished-run markers appended. The UI keys its
+     * exactly-once post-run refresh on this instead of marker text (two
+     * runs can produce identical markers).
+     */
+    @Volatile
+    var finishedRunSeq: Long = 0
+        private set
+
     fun append(line: String) {
         // Mirror every run-log line (including [dbg] engine diagnostics) to
         // logcat so `adb logcat` captures the full automation trace.
@@ -371,6 +424,7 @@ object RunLog {
             lines.addLast(line)
             while (lines.size > MAX) lines.removeFirst()
             version++
+            if (line.startsWith("[dbg] run finished:")) finishedRunSeq++
         }
     }
 
@@ -381,5 +435,17 @@ object RunLog {
             lines.clear()
             version++
         }
+    }
+}
+
+/**
+ * Notification Cancel action target. A broadcast receiver (unlike
+ * startService) can be delivered while the app is backgrounded behind
+ * Settings; it cancels the engine and stops the runner service.
+ */
+class CancelRunReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        FileLogger.log("service", "cancel requested from notification")
+        CacheRunnerService.cancel(context)
     }
 }

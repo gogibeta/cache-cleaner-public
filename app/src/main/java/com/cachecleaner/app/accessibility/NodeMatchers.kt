@@ -23,4 +23,42 @@ object NodeMatchers {
         if (text.isNullOrEmpty()) return false
         return text.trim().lowercase(Locale.ROOT) in CONFIRM_TEXTS
     }
+
+    /**
+     * How well [candidate] (a node's text/contentDescription) matches the
+     * [target] label being searched for:
+     * - 0: exact match (trimmed, case-insensitive)
+     * - 1: candidate starts with the target ("Storage & cache" vs "Storage")
+     * - 2: candidate merely contains the target ("Clear storage" vs "Storage")
+     * - -1: no match
+     *
+     * Ranking matters because substring matching alone picks the first node
+     * in tree order: searching "Storage" could land on a summary line or on
+     * the "Clear storage" button of the wrong screen instead of the actual
+     * Storage row. Callers must prefer the lowest rank (and, within a rank,
+     * the shortest candidate — the most specific label).
+     */
+    fun textMatchRank(candidate: String?, target: String): Int {
+        if (candidate.isNullOrEmpty() || target.isEmpty()) return -1
+        val c = candidate.trim().lowercase(Locale.ROOT)
+        val t = target.trim().lowercase(Locale.ROOT)
+        if (c.isEmpty() || t.isEmpty()) return -1
+        return when {
+            c == t -> 0
+            c.startsWith(t) -> 1
+            c.contains(t) -> 2
+            else -> -1
+        }
+    }
+
+    /**
+     * Comparable match score for [candidate] vs [target]: lower is better,
+     * [Int.MAX_VALUE] means no match. Combines [textMatchRank] with the
+     * candidate length so exact/short labels beat long containing ones.
+     */
+    fun matchScore(candidate: String?, target: String): Int {
+        val rank = textMatchRank(candidate, target)
+        if (rank < 0) return Int.MAX_VALUE
+        return rank * 1000 + (candidate?.trim()?.length ?: 0)
+    }
 }

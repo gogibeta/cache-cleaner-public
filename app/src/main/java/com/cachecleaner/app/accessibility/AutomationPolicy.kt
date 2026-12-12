@@ -8,11 +8,15 @@ package com.cachecleaner.app.accessibility
  *
  * - Per-package watchdog: 10 seconds normally, 6 seconds in turbo mode
  *   (the Storage screen can be slow).
- * - Inter-package delay: 1000 ms normally, 0 ms in turbo mode.
+ * - Inter-package delay: 500 ms normally, 0 ms in turbo mode. (The
+ *   stale-window/label gate makes a long settle delay unnecessary.)
  * - Pre-click delay (Storage / Clear cache / dialog OK): 100 ms normally,
  *   0 ms in turbo mode.
  * - Confirmation-dialog watchdog after the clear click: 2500 ms normally,
- *   600 ms in turbo mode.
+ *   600 ms in turbo mode. This is an upper bound only: the engine exits
+ *   the dialog wait early once the Clear-cache button is disabled/gone
+ *   with no dialog present (cache already cleared), so the typical
+ *   no-dialog package does not pay the full watchdog in either mode.
  *
  * Event-type handling: the service declares the full mask
  * (window-state-changed + view-scrolled + window-content-changed) statically
@@ -29,7 +33,7 @@ object AutomationPolicy {
     const val TURBO_PACKAGE_TIMEOUT_MS = 6000L
 
     /** Inter-package delay, normal mode. */
-    const val NORMAL_INTER_DELAY_MS = 1000L
+    const val NORMAL_INTER_DELAY_MS = 500L
 
     /** Inter-package delay, turbo mode. */
     const val TURBO_INTER_DELAY_MS = 0L
@@ -56,6 +60,21 @@ object AutomationPolicy {
      * waiting. Must be shorter than the per-package watchdog (6 s turbo).
      */
     const val STORAGE_SETTLE_TIMEOUT_MS = 2500L
+
+    /**
+     * How long to wait for the Storage screen to appear after a successful
+     * Storage-row click before pressing back and retrying the package.
+     * Phone logs show the screen normally appears in <2 s. This MUST stay
+     * below the per-package watchdog in both modes — the old fixed 8 s
+     * could never fire in turbo mode (6 s watchdog), so a true-but-no-op
+     * Storage click burned the whole attempt instead of retrying cleanly.
+     */
+    const val NORMAL_STORAGE_OPEN_TIMEOUT_MS = 6000L
+    const val TURBO_STORAGE_OPEN_TIMEOUT_MS = 4000L
+
+    /** Storage-screen-open watchdog for the current mode. */
+    fun storageOpenTimeoutMs(turbo: Boolean): Long =
+        if (turbo) TURBO_STORAGE_OPEN_TIMEOUT_MS else NORMAL_STORAGE_OPEN_TIMEOUT_MS
 
     const val EVENT_WINDOW_STATE_CHANGED = 32
     const val EVENT_WINDOW_CONTENT_CHANGED = 2048

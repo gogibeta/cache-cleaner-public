@@ -40,6 +40,30 @@ jobs:
           name: app-release-unsigned
           path: app/build/outputs/apk/release/app-release-unsigned.apk
 
+      # Play Store artifact. Unsigned here on purpose: the upload keystore
+      # and passwords are never committed; sign the AAB locally / in a
+      # protected release environment before uploading to Play Console.
+      - name: Build release AAB (Play bundle)
+        run: ./gradlew :app:bundleRelease --stacktrace
+
+      # 16 KB page-size readiness (Play requirement from 2027-02-01):
+      # report any native libraries in the bundle and their alignment.
+      - name: Check native libraries (16 KB pages)
+        run: |
+          AAB=app/build/outputs/bundle/release/app-release.aab
+          if unzip -l "$AAB" | grep -q '\.so$'; then
+            unzip -l "$AAB" | grep '\.so$'
+            "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$AAB" || true
+          else
+            echo "No native .so libraries in AAB: 16 KB page-size alignment not applicable."
+          fi
+
+      - name: Upload release AAB
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release-aab-unsigned
+          path: app/build/outputs/bundle/release/app-release.aab
+
   emulator-test:
     needs: build
     # x86_64 Linux boots under software emulation in ~8 min; give it a

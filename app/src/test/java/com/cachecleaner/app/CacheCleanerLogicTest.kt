@@ -1,15 +1,19 @@
 package com.cachecleaner.app
 
+import com.cachecleaner.app.accessibility.AttemptGate
 import com.cachecleaner.app.accessibility.AttemptSignal
 import com.cachecleaner.app.accessibility.AutomationPolicy
 import com.cachecleaner.app.accessibility.NodeMatchers
 import com.cachecleaner.app.accessibility.PackageOutcome
 import com.cachecleaner.app.accessibility.Step
 import com.cachecleaner.app.accessibility.nextStep
+import com.cachecleaner.app.data.AppListPolicy
+import com.cachecleaner.app.data.CacheFreedCalculator
 import com.cachecleaner.app.data.AutoWhitelist
 import com.cachecleaner.app.data.RunningClassifier
 import com.cachecleaner.app.ui.formatBytes
 import com.cachecleaner.app.ui.formatRunMarker
+import com.cachecleaner.app.ui.RunFinishTracker
 import com.cachecleaner.app.ui.parseRunSummary
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -90,8 +94,8 @@ class CacheCleanerLogicTest {
     }
 
     @Test
-    fun policy_interDelay_normalIs1000_turboIs0() {
-        assertEquals(1000L, AutomationPolicy.interDelayMs(false))
+    fun policy_interDelay_normalIs500_turboIs0() {
+        assertEquals(500L, AutomationPolicy.interDelayMs(false))
         assertEquals(0L, AutomationPolicy.interDelayMs(true))
     }
 
@@ -343,15 +347,250 @@ class CacheCleanerLogicTest {
         assertNull(parseRunSummary("run finished: cleaned=x failed=0 skipped=0"))
     }
 
+    // ---------- AppListPolicy: include system apps toggle ----------
+
+    @Test
+    fun systemApps_flagMatchesAndroid() {
+        // ApplicationInfo.FLAG_SYSTEM == 1 shl 0.
+        assertEquals(1 shl 0, AppListPolicy.FLAG_SYSTEM)
+        assertTrue(AppListPolicy.isSystemApp(AppListPolicy.FLAG_SYSTEM))
+        // Updated system apps keep FLAG_SYSTEM (plus FLAG_UPDATED_SYSTEM_APP=128).
+        assertTrue(AppListPolicy.isSystemApp(AppListPolicy.FLAG_SYSTEM or 128))
+        assertFalse(AppListPolicy.isSystemApp(0))
+        assertFalse(AppListPolicy.isSystemApp(128))
+    }
+
+    @Test
+    fun systemApps_includedByDefault() {
+        // Toggle ON (the default) preserves historical behavior.
+        assertTrue(AppListPolicy.shouldInclude(AppListPolicy.FLAG_SYSTEM, true))
+        assertTrue(AppListPolicy.shouldInclude(0, true))
+    }
+
+    @Test
+    fun systemApps_excludedWhenToggleOff() {
+        assertFalse(AppListPolicy.shouldInclude(AppListPolicy.FLAG_SYSTEM, false))
+        assertFalse(
+            AppListPolicy.shouldInclude(AppListPolicy.FLAG_SYSTEM or 128, false)
+        )
+        // User-installed apps always stay.
+        assertTrue(AppListPolicy.shouldInclude(0, false))
+    }
+
+    // ---------- NodeMatchers: label ranking ----------
+
+    @Test
+    fun matchRank_exactBeatsStartsWithBeatsContains() {
+        assertEquals(0, NodeMatchers.textMatchRank("Storage", "Storage"))
+        assertEquals(0, NodeMatchers.textMatchRank(" storage ", "Storage"))
+        assertEquals(1, NodeMatchers.textMatchRank("Storage & cache", "Storage"))
+        assertEquals(2, NodeMatchers.textMatchRank("Clear storage", "Storage"))
+        assertEquals(2, NodeMatchers.textMatchRank("Internal storage", "Storage"))
+        assertEquals(-1, NodeMatchers.textMatchRank("Battery", "Storage"))
+        assertEquals(-1, NodeMatchers.textMatchRank(null, "Storage"))
+        assertEquals(-1, NodeMatchers.textMatchRank("Storage", ""))
+    }
+
+    @Test
+    fun matchScore_storageRowBeatsClearStorageButton() {
+        // Searching "Storage" must prefer the row over the destructive
+        // "Clear storage" button on the Storage screen.
+        val row = NodeMatchers.matchScore("Storage & cache", "Storage")
+        val button = NodeMatchers.matchScore("Clear storage", "Storage")
+        assertTrue(row < button)
+        // Exact label beats both.
+        assertTrue(NodeMatchers.matchScore("Storage", "Storage") < row)
+        assertEquals(Int.MAX_VALUE, NodeMatchers.matchScore("Battery", "Storage"))
+    }
+
+    @Test
+    fun confirmText_isExactOnly() {
+        // Substring "ok" inside another word must never count as dialog OK.
+        assertFalse(NodeMatchers.isConfirmText("Bookmarks"))
+        assertFalse(NodeMatchers.isConfirmText("OK, got it"))
+        assertTrue(NodeMatchers.isConfirmText(" OK "))
+    }
+
+    // ---------- AttemptGate: stale attempt isolation ----------
+
+    @Test
+    fun attemptGate_onlyLatestEpochIsCurrent() {
+        val gate = AttemptGate()
+        val first = gate.begin()
+        assertTrue(gate.isCurrent(first))
+        val second = gate.begin()
+        assertFalse(gate.isCurrent(first))
+        assertTrue(gate.isCurrent(second))
+        assertEquals(second, gate.current())
+    }
+
+    @Test
+    fun attemptGate_invalidateStalesEverything() {
+        val gate = AttemptGate()
+        val epoch = gate.begin()
+        gate.invalidate()
+        assertFalse(gate.isCurrent(epoch))
+        // A later attempt gets a fresh, current epoch.
+        val next = gate.begin()
+        assertTrue(gate.isCurrent(next))
+        assertFalse(gate.isCurrent(epoch))
+    }
+
+    @Test
+    fun attemptGate_zeroEpochNeverCurrent() {
+        val gate = AttemptGate()
+        assertFalse(gate.isCurrent(0))
+    }
+
+    // ---------- AutomationPolicy: watchdog consistency ----------
+
+    @Test
+    fun policy_storageOpenWatchdog_firesBeforePackageTimeout() {
+        // Regression: the old fixed 8 s open watchdog could never fire in
+        // turbo mode (6 s package watchdog).
+        assertTrue(
+            AutomationPolicy.storageOpenTimeoutMs(true) <
+                AutomationPolicy.packageTimeoutMs(true)
+        )
+        assertTrue(
+            AutomationPolicy.storageOpenTimeoutMs(false) <
+                AutomationPolicy.packageTimeoutMs(false)
+        )
+        assertEquals(4000L, AutomationPolicy.storageOpenTimeoutMs(true))
+        assertEquals(6000L, AutomationPolicy.storageOpenTimeoutMs(false))
+    }
+
+    @Test
+    fun policy_dialogWatchdog_withinPackageTimeout() {
+        assertTrue(
+            AutomationPolicy.dialogWatchdogMs(true) <
+                AutomationPolicy.packageTimeoutMs(true)
+        )
+        assertTrue(
+            AutomationPolicy.dialogWatchdogMs(false) <
+                AutomationPolicy.packageTimeoutMs(false)
+        )
+    }
+
+    @Test
+    fun marker_exactFreedBytes_notTruncatedToMb() {
+        // Sub-MB frees must not report as 0 in the summary.
+        val marker = formatRunMarker(1, 0, 0, 500_000L, 3_000L, false)
+        val s = parseRunSummary(marker)!!
+        assertEquals(500_000L, s.cacheFreedBytes)
+    }
+
+    @Test
+    fun marker_oldFormatWithoutExactBytes_stillParses() {
+        val s = parseRunSummary(
+            "run finished: cleaned=2 failed=0 skipped=1 cache_freed_mb=5 duration_s=9 turbo=true"
+        )!!
+        assertEquals(5L * 1_048_576L, s.cacheFreedBytes)
+        assertEquals(9_000L, s.durationMs)
+        assertTrue(s.turbo)
+    }
+
+    @Test
+    fun runFinishTracker_refreshesExactlyOncePerRun() {
+        val tracker = RunFinishTracker()
+        assertFalse(tracker.shouldRefresh(0L))
+        assertTrue(tracker.shouldRefresh(1L))
+        assertFalse(tracker.shouldRefresh(1L))
+        // Second run, even with identical marker text, has a new sequence.
+        assertTrue(tracker.shouldRefresh(2L))
+        assertFalse(tracker.shouldRefresh(2L))
+    }
+
+    // ---------- CacheFreedCalculator: numbers ----------
+
+    @Test
+    fun freed_sumsOnlyCleanedPackages() {
+        val before = mapOf("a" to 1000L, "b" to 2000L, "c" to 4000L)
+        val after = mapOf("a" to 100L, "b" to 0L, "c" to 0L)
+        // b skipped, c failed: only a counts, even though b/c shrank too.
+        assertEquals(900L, CacheFreedCalculator.freedBytes(listOf("a"), before, after))
+        assertEquals(
+            2900L,
+            CacheFreedCalculator.freedBytes(listOf("a", "b"), before, after)
+        )
+    }
+
+    @Test
+    fun freed_neverNegative_neverMoreThanBefore() {
+        // App wrote new cache during the run: after > before -> 0, not negative.
+        assertEquals(
+            0L,
+            CacheFreedCalculator.freedBytes(
+                listOf("a"), mapOf("a" to 100L), mapOf("a" to 500L)
+            )
+        )
+        // Negative/corrupt measurements clamp to 0.
+        assertEquals(
+            0L,
+            CacheFreedCalculator.freedBytes(
+                listOf("a"), mapOf("a" to -50L), mapOf("a" to -10L)
+            )
+        )
+        // Missing measurements count as 0; duplicates counted once.
+        assertEquals(
+            100L,
+            CacheFreedCalculator.freedBytes(
+                listOf("a", "a", "missing"), mapOf("a" to 100L), emptyMap()
+            )
+        )
+        assertEquals(0L, CacheFreedCalculator.freedBytes(emptyList(), emptyMap(), emptyMap()))
+    }
+
+    @Test
+    fun totalListed_dedupesSharedUid() {
+        // Two packages sharing uid 100 report the same shared cache;
+        // the total must count it once.
+        val entries = listOf(100 to 1000L, 100 to 1000L, 101 to 500L)
+        assertEquals(1500L, CacheFreedCalculator.totalListedCacheBytes(entries))
+        // Slight measurement differences for the same uid take the max.
+        assertEquals(
+            1500L,
+            CacheFreedCalculator.totalListedCacheBytes(
+                listOf(100 to 900L, 100 to 1000L, 101 to 500L)
+            )
+        )
+        assertEquals(0L, CacheFreedCalculator.totalListedCacheBytes(emptyList()))
+    }
+
+    @Test
+    fun threshold_atOrAboveIncluded_belowExcluded() {
+        val mb = 1024L * 1024L
+        assertTrue(AppListPolicy.meetsCacheThreshold(mb, mb, true))
+        assertTrue(AppListPolicy.meetsCacheThreshold(mb + 1, mb, true))
+        assertFalse(AppListPolicy.meetsCacheThreshold(mb - 1, mb, true))
+        assertTrue(AppListPolicy.meetsCacheThreshold(0L, 0L, true))
+        // Without usage access the filter is bypassed (all report 0).
+        assertTrue(AppListPolicy.meetsCacheThreshold(0L, mb, false))
+    }
+
+    @Test
+    fun sorting_exactBytesDescThenLabel() {
+        val items = listOf(
+            Triple("b", 1000L, "Beta"),
+            Triple("a", 3000L, "Alpha"),
+            Triple("c", 1000L, "alpha2"),
+            Triple("d", 0L, "Delta")
+        )
+        val sorted = AppListPolicy.sortByCacheDesc(items, { it.second }, { it.third })
+        assertEquals(listOf("a", "c", "b", "d"), sorted.map { it.first })
+    }
+
     // ---------- formatBytes ----------
 
     @Test
     fun formatBytes_scales() {
         assertEquals("1.50 GB", formatBytes((1.5 * 1_073_741_824).toLong()))
-        assertEquals("42 MB", formatBytes(42L * 1_048_576L))
-        assertEquals("7 KB", formatBytes(7L * 1024L))
-        assertEquals("0 KB", formatBytes(0L))
+        assertEquals("42.0 MB", formatBytes(42L * 1_048_576L))
+        assertEquals("1.5 MB", formatBytes(3L * 524_288L))
+        assertEquals("512 KB", formatBytes(512L * 1024L))
+        assertEquals("7.0 KB", formatBytes(7L * 1024L))
+        assertEquals("0.0 KB", formatBytes(0L))
         // Never negative.
-        assertEquals("0 KB", formatBytes(-100L))
+        assertEquals("0.0 KB", formatBytes(-100L))
     }
 }

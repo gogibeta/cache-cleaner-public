@@ -7,19 +7,23 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -71,7 +75,7 @@ fun WhitelistScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.whitelist_title)) },
+                title = { Text(stringResource(R.string.whitelist_title), style = MaterialTheme.typography.titleLarge) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
@@ -92,7 +96,7 @@ fun WhitelistScreen(
             }
         } else {
             LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(inner).padding(16.dp),
+                modifier = Modifier.fillMaxSize().padding(inner).padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 item {
@@ -102,18 +106,33 @@ fun WhitelistScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                items(whitelist.sorted(), key = { it }) { pkg ->
+                val sorted = whitelist.sorted()
+                itemsIndexed(sorted, key = { _, pkg -> pkg }) { index, pkg ->
                     val label = labels[pkg] ?: pkg
-                    Card(modifier = Modifier.fillMaxWidth()) {
+                    val shape = RoundedCornerShape(
+                        topStart = if (index == 0) 16.dp else 0.dp,
+                        topEnd = if (index == 0) 16.dp else 0.dp,
+                        bottomStart = if (index == sorted.lastIndex) 16.dp else 0.dp,
+                        bottomEnd = if (index == sorted.lastIndex) 16.dp else 0.dp
+                    )
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(shape)
+                            .background(MaterialTheme.colorScheme.surface)
+                    ) {
                         Row(
-                            Modifier.fillMaxWidth().padding(12.dp),
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 56.dp)
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Text(label, fontWeight = FontWeight.Medium)
+                                Text(label, style = MaterialTheme.typography.bodyLarge)
                                 Text(
                                     pkg,
-                                    fontSize = 12.sp,
+                                    style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
@@ -125,6 +144,12 @@ fun WhitelistScreen(
                                     tint = MaterialTheme.colorScheme.error
                                 )
                             }
+                        }
+                        if (index != sorted.lastIndex) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 16.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant
+                            )
                         }
                     }
                 }
