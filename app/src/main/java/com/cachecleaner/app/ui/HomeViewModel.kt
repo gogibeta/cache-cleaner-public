@@ -106,6 +106,13 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     /** True once the service has been seen connected in this session. */
     private var a11yWasConnected = false
 
+    /** When the service was first seen enabled-but-not-connected. */
+    private var a11yNotConnectedSinceMs = 0L
+
+    private companion object {
+        const val A11Y_BANNER_GRACE_MS = 4000L
+    }
+
     private val _query = MutableStateFlow("")
     val query: StateFlow<String> = _query.asStateFlow()
 
@@ -203,7 +210,19 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         _a11yState.value = state
         _a11yEnabled.value = state == A11yState.CONNECTED
         if (state == A11yState.CONNECTED) a11yWasConnected = true
-        _showA11yStoppedBanner.value =
+        // Grace period: right after the user enables the service (or the
+        // system rebinds it), enabled-but-not-connected is normal for a
+        // few seconds. Flashing "service stopped" then is wrong and
+        // scary; only show the banner if it stays disconnected.
+        val now = android.os.SystemClock.uptimeMillis()
+        if (state == A11yState.ENABLED_NOT_CONNECTED) {
+            if (a11yNotConnectedSinceMs == 0L) a11yNotConnectedSinceMs = now
+        } else {
+            a11yNotConnectedSinceMs = 0L
+        }
+        val sustained = state != A11yState.ENABLED_NOT_CONNECTED ||
+            now - a11yNotConnectedSinceMs >= A11Y_BANNER_GRACE_MS
+        _showA11yStoppedBanner.value = sustained &&
             A11yStateLogic.showStoppedBanner(state, a11yWasConnected)
     }
 
@@ -215,7 +234,10 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     fun openBatterySettings() {
         try {
             val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .setFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                )
             getApplication<Application>().startActivity(intent)
         } catch (_: Exception) {
         }

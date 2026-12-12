@@ -32,6 +32,7 @@ fun formatBytes(bytes: Long): String {
     if (mb >= 1) return String.format(Locale.US, "%.1f MB", mb)
     val kb = b / 1024.0
     if (kb >= 100) return String.format(Locale.US, "%.0f KB", kb)
+    if (b == 0L) return "0 KB"
     return String.format(Locale.US, "%.1f KB", kb)
 }
 

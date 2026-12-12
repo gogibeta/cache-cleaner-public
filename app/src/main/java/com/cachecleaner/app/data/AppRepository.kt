@@ -67,7 +67,10 @@ class AppRepository(private val context: Context) {
         try {
             context.startActivity(
                 Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    )
                 }
             )
         } catch (_: Exception) {

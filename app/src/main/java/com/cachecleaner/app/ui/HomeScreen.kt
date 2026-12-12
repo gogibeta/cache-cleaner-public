@@ -134,7 +134,10 @@ fun HomeScreen(
         try {
             context.startActivity(
                 Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    )
                 }
             )
         } catch (_: Exception) {
@@ -313,8 +316,14 @@ fun HomeScreen(
                 item {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState())
                     ) {
                         FilterChip(
                             selected = filter == AppFilter.ALL,
@@ -331,6 +340,7 @@ fun HomeScreen(
                             onClick = { filter = AppFilter.RUNNING },
                             label = { Text(stringResource(R.string.filter_running)) }
                         )
+                    }
                         TextButton(
                             onClick = { vm.selectAllVisible(visible) },
                             enabled = !running,
@@ -807,7 +817,9 @@ private fun CleanAction(
                 Icon(Icons.Filled.PlayArrow, null)
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    if (selectedCount > 0)
+                    if (selectedCount == 1)
+                        stringResource(R.string.clean_one_app)
+                    else if (selectedCount > 0)
                         stringResource(R.string.clean_n_apps, selectedCount)
                     else
                         stringResource(R.string.clean_apps),

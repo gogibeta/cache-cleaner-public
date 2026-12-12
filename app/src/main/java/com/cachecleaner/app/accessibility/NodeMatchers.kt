@@ -61,4 +61,31 @@ object NodeMatchers {
         if (rank < 0) return Int.MAX_VALUE
         return rank * 1000 + (candidate?.trim()?.length ?: 0)
     }
+
+    /**
+     * True when a node's label exactly matches an excluded control
+     * (e.g. "Clear storage" while searching for the Storage row or the
+     * Clear-cache button). Excluded nodes are never click candidates.
+     */
+    fun isExcludedLabel(
+        text: String?,
+        desc: String?,
+        exclude: Collection<String>
+    ): Boolean = exclude.any {
+        textMatchRank(text, it) == 0 || textMatchRank(desc, it) == 0
+    }
+
+    /**
+     * True when dialog text indicates a delete-app-data confirmation.
+     * Such a dialog must never be confirmed by cache automation: its
+     * positive button (DELETE) shares android:id/button1 with the
+     * clear-cache OK.
+     */
+    fun isDeleteDataDialogText(text: String?): Boolean {
+        if (text.isNullOrEmpty()) return false
+        val t = text.lowercase(Locale.ROOT)
+        return "delete app data" in t || "delete this app" in t ||
+            "permanently deleted" in t || "clear storage" in t ||
+            "clear data" in t || "erase all data" in t
+    }
 }

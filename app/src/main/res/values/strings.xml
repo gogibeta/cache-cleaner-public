@@ -40,6 +40,7 @@
     <string name="include_system_apps_desc">Show pre-installed system apps in the list. Turn off to only see apps you installed.</string>
     <string name="clean_apps">Clean cache</string>
     <string name="clean_n_apps">Clean cache for %d apps</string>
+    <string name="clean_one_app">Clean cache for 1 app</string>
     <string name="select_hint">Select apps from the list below to enable this button.</string>
     <string name="cancel_run">Cancel run</string>
 

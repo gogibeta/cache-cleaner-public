@@ -667,4 +667,37 @@ class CacheCleanerLogicTest {
             )
         }
     }
+
+    @Test
+    fun clearStorageNeverMatchesStorageRowOrClearCache() {
+        val exclude = listOf("Clear storage", "Clear data")
+        // The delete-data controls are excluded however well they match
+        // "Storage" as a substring.
+        assertTrue(NodeMatchers.isExcludedLabel("Clear storage", null, exclude))
+        assertTrue(NodeMatchers.isExcludedLabel("Clear data", null, exclude))
+        assertTrue(NodeMatchers.isExcludedLabel(null, "Clear storage", exclude))
+        // Legitimate targets are not excluded.
+        assertFalse(NodeMatchers.isExcludedLabel("Storage & cache", null, exclude))
+        assertFalse(NodeMatchers.isExcludedLabel("Clear cache", null, exclude))
+        assertFalse(NodeMatchers.isExcludedLabel("Storage", null, exclude))
+    }
+
+    @Test
+    fun deleteDataDialogTextIsRefused() {
+        assertTrue(NodeMatchers.isDeleteDataDialogText("Delete app data?"))
+        assertTrue(
+            NodeMatchers.isDeleteDataDialogText(
+                "This app's data will be permanently deleted from this device"
+            )
+        )
+        assertTrue(NodeMatchers.isDeleteDataDialogText("Clear storage"))
+        assertFalse(NodeMatchers.isDeleteDataDialogText("Clear cache?"))
+        assertFalse(NodeMatchers.isDeleteDataDialogText("OK"))
+        assertFalse(NodeMatchers.isDeleteDataDialogText(null))
+    }
+
+    @Test
+    fun formatBytesZeroIsClean() {
+        assertEquals("0 KB", formatBytes(0))
+    }
 }

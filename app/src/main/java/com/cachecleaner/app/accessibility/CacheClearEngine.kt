@@ -1221,6 +1221,20 @@ class CacheClearEngine(private val appContext: Context) {
                 val dialogRoot = activeRoot()
                 if (dialogRoot != null) {
                     try {
+                        if (hasDeleteDataDialogText(dialogRoot)) {
+                            // Wrong dialog (delete app data): never
+                            // confirm it. Back out and retry the package
+                            // from a clean App-info state.
+                            try {
+                                CacheAccessService.instance?.pressBack()
+                            } catch (_: Exception) {
+                            }
+                            delay(400)
+                            completeAttempt(
+                                AttemptSignal.CLEAR_CACHE_MISSING, epoch
+                            )
+                            return@launchAttempt
+                        }
                         val ok = findDialogOkButton(dialogRoot, null)
                         if (ok != null) {
                             if (!claimDialogAction()) {
@@ -1508,7 +1522,12 @@ class CacheClearEngine(private val appContext: Context) {
         eventPkg: String
     ): AccessibilityNodeInfo? = findBestClickable(
         root,
-        localizedSettingsTexts(eventPkg, STORAGE_RES_NAMES) + STORAGE_EN_FALLBACK
+        localizedSettingsTexts(eventPkg, STORAGE_RES_NAMES) + STORAGE_EN_FALLBACK,
+        // Never land on "Clear storage"/"Clear data" while looking for
+        // the Storage row: on the Storage screen that button contains
+        // "storage" and tapping it opens the delete-data dialog.
+        exclude = localizedSettingsTexts(eventPkg, CLEAR_DATA_RES_NAMES) +
+            CLEAR_DATA_EN_FALLBACK
     )
 
     private fun findClearCacheButton(
@@ -1516,7 +1535,9 @@ class CacheClearEngine(private val appContext: Context) {
         eventPkg: String
     ): AccessibilityNodeInfo? = findBestClickable(
         root,
-        localizedSettingsTexts(eventPkg, CLEAR_CACHE_RES_NAMES) + CLEAR_CACHE_EN_FALLBACK
+        localizedSettingsTexts(eventPkg, CLEAR_CACHE_RES_NAMES) + CLEAR_CACHE_EN_FALLBACK,
+        exclude = localizedSettingsTexts(eventPkg, CLEAR_DATA_RES_NAMES) +
+            CLEAR_DATA_EN_FALLBACK
     )
 
     private fun findClearDataButton(
@@ -1540,8 +1561,16 @@ class CacheClearEngine(private val appContext: Context) {
         root: AccessibilityNodeInfo,
         eventClass: String?
     ): AccessibilityNodeInfo? {
-        for (id in DIALOG_OK_VIEW_IDS) {
-            findClickableByViewId(root, id)?.let { return it }
+        // A delete-data dialog ("Delete app data?" / DELETE) must never
+        // be confirmed: its positive button is also android:id/button1.
+        // Refuse outright; the caller backs out and retries the package.
+        if (hasDeleteDataDialogText(root)) return null
+        // button1 alone is not proof this is a clear-cache dialog (any
+        // AlertDialog has one). Require cache-related dialog text too.
+        if (hasCacheDialogText(root)) {
+            for (id in DIALOG_OK_VIEW_IDS) {
+                findClickableByViewId(root, id)?.let { return it }
+            }
         }
         val dialogClass = eventClass?.contains("Dialog", ignoreCase = true) == true
         if (!dialogClass && !hasCacheDialogText(root)) return null
@@ -1563,6 +1592,19 @@ class CacheClearEngine(private val appContext: Context) {
             }
         }
         return null
+    }
+
+    /**
+     * Text indicating a delete-app-data confirmation. Such a dialog is
+     * never confirmed by this engine under any circumstances.
+     */
+    private fun hasDeleteDataDialogText(root: AccessibilityNodeInfo): Boolean {
+        for ((_, text, desc) in labeledNodes(root)) {
+            if (NodeMatchers.isDeleteDataDialogText(text) ||
+                NodeMatchers.isDeleteDataDialogText(desc)
+            ) return true
+        }
+        return false
     }
 
     /** Cache-related text suggesting a clear-cache confirmation dialog. */
@@ -1662,11 +1704,16 @@ class CacheClearEngine(private val appContext: Context) {
      */
     private fun findBestClickable(
         root: AccessibilityNodeInfo,
-        targets: Collection<String>
+        targets: Collection<String>,
+        exclude: Collection<String> = emptyList()
     ): AccessibilityNodeInfo? {
         if (targets.isEmpty()) return null
         val candidates = ArrayList<Pair<Int, AccessibilityNodeInfo>>()
         for ((node, text, desc) in labeledNodes(root)) {
+            // Hard exclusion: a node whose label exactly matches an
+            // excluded control (e.g. "Clear storage") is never a
+            // candidate, however well it matches the target.
+            if (NodeMatchers.isExcludedLabel(text, desc, exclude)) continue
             var best = Int.MAX_VALUE
             for (target in targets) {
                 best = minOf(
