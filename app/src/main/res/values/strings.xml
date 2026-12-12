@@ -120,4 +120,13 @@
 These stop OriginOS from killing the accessibility service between runs.</string>
     <string name="result_service_lost">The accessibility service stopped during this run, so it ended early. Re-enable it and run again.</string>
     <string name="cancel">Cancel</string>
+    <string name="theme_title">Theme</string>
+    <string name="theme_desc">Appearance of the app</string>
+    <string name="theme_system">System</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_dark">Dark</string>
+    <string name="about_title">About</string>
+    <string name="about_tagline">Clear app caches in one tap, no root needed.</string>
+    <string name="about_how_title">How it works</string>
+    <string name="about_how_text">Cache Cleaner uses an accessibility service, only during a clean run you start, to open each selected app\'s App info screen and tap Storage, then Clear cache, then OK if a dialog appears. It never taps Clear storage and never confirms a delete-data dialog. Nothing is collected or sent anywhere; cache sizes are measured on-device with usage access. Results are best-effort: Android decides what each app releases.</string>
 </resources>

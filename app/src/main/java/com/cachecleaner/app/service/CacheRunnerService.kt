@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.cachecleaner.app.MainActivity
 import com.cachecleaner.app.R
@@ -98,6 +99,41 @@ class CacheRunnerService : Service() {
      */
     private var currentRunId = 0
 
+    /**
+     * Partial wake lock held for the whole run. On vivo/OriginOS the
+     * accessibility service was being removed mid-run (user report
+     * 2026-12-13: enable, tap Clean, service gone, re-add, works on the
+     * third try; Stop Apps with shorter runs was unaffected). Keeping the
+     * CPU awake and the process foreground for the full run stops the
+     * OEM power manager from killing the process — and with it the
+     * bound accessibility service — while Settings is in front.
+     */
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    private fun acquireWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            wakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "CacheCleaner:cleanRun"
+            ).apply {
+                setReferenceCounted(false)
+                // Bounded: a run is minutes at most; never hold forever.
+                acquire(15 * 60 * 1000L)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {
+        }
+        wakeLock = null
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -139,6 +175,7 @@ class CacheRunnerService : Service() {
                     return START_NOT_STICKY
                 }
                 startAsForeground(getString(R.string.notif_starting))
+                acquireWakeLock()
                 beginRun(packages, turbo)
             }
         }
@@ -415,6 +452,7 @@ class CacheRunnerService : Service() {
     }
 
     override fun onDestroy() {
+        releaseWakeLock()
         try {
             engine?.cancel()
         } catch (_: Exception) {

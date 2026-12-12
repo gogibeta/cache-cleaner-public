@@ -153,6 +153,7 @@ class CacheClearEngine(private val appContext: Context) {
     private var attemptSignal: CompletableDeferred<AttemptSignal>? = null
     private var clearCacheClicked = false
     private var scrollTries = 0
+    private var lastContentEventHandledMs = 0L
     private var lastScrollTimeMs = 0L
     private var appInfoEvidenceSinceMs = 0L
     /**
@@ -624,6 +625,19 @@ class CacheClearEngine(private val appContext: Context) {
         try {
         if (!running) return
         val type = event.eventType
+        // Throttle content-changed floods: with notificationTimeout=0,
+        // vivo Settings can deliver hundreds of content-changed events
+        // per second (animations, storage-stats updates), each triggering
+        // a full node-tree walk on the main thread. Saturating the main
+        // thread risks an ANR, and Android disables accessibility
+        // services that ANR — the user then finds the service removed
+        // mid-run. State-changed events are never throttled; the pollers
+        // cover anything a throttled content event would have shown.
+        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastContentEventHandledMs < CONTENT_EVENT_THROTTLE_MS) return
+            lastContentEventHandledMs = now
+        }
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_VIEW_SCROLLED &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
@@ -1941,6 +1955,7 @@ class CacheClearEngine(private val appContext: Context) {
 
         /** Max scroll attempts looking for the Storage row. */
         private const val MAX_SCROLLS = 7
+        private const val CONTENT_EVENT_THROTTLE_MS = 40L
 
         /** Minimum spacing between App-info scroll attempts. */
         private const val SCROLL_INTERVAL_MS = 350L

@@ -9,10 +9,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.cachecleaner.app.ui.AboutScreen
 import com.cachecleaner.app.ui.HomeScreen
 import com.cachecleaner.app.ui.HomeViewModel
 import com.cachecleaner.app.ui.CacheCleanerTheme
@@ -40,16 +44,30 @@ class MainActivity : ComponentActivity() {
             if (!granted) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
         setContent {
-            CacheCleanerTheme {
+            // Share one ViewModel across destinations; theme follows the
+            // user's System/Light/Dark choice.
+            val vm: HomeViewModel = viewModel()
+            val themeMode by vm.themeMode.collectAsState()
+            val darkTheme = when (themeMode) {
+                "dark" -> true
+                "light" -> false
+                else -> isSystemInDarkTheme()
+            }
+            CacheCleanerTheme(darkTheme = darkTheme) {
                 val nav = rememberNavController()
-                // Share one ViewModel across both destinations.
-                val vm: HomeViewModel = viewModel()
                 NavHost(navController = nav, startDestination = "home") {
                     composable("home") {
-                        HomeScreen(vm = vm, onOpenWhitelist = { nav.navigate("whitelist") })
+                        HomeScreen(
+                            vm = vm,
+                            onOpenWhitelist = { nav.navigate("whitelist") },
+                            onOpenAbout = { nav.navigate("about") }
+                        )
                     }
                     composable("whitelist") {
                         WhitelistScreen(vm = vm, onBack = { nav.popBackStack() })
+                    }
+                    composable("about") {
+                        AboutScreen(onBack = { nav.popBackStack() })
                     }
                 }
             }

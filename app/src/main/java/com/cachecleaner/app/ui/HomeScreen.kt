@@ -105,7 +105,8 @@ import kotlinx.coroutines.withContext
 @Composable
 fun HomeScreen(
     vm: HomeViewModel = viewModel(),
-    onOpenWhitelist: () -> Unit
+    onOpenWhitelist: () -> Unit,
+    onOpenAbout: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val apps by vm.apps.collectAsState()
@@ -114,6 +115,7 @@ fun HomeScreen(
     val loading by vm.loading.collectAsState()
     val selection by vm.selection.collectAsState()
     val turbo by vm.turbo.collectAsState()
+    val themeMode by vm.themeMode.collectAsState()
     val includeSystemApps by vm.includeSystemApps.collectAsState()
     val running by vm.running.collectAsState()
     val progress by vm.progress.collectAsState()
@@ -128,7 +130,6 @@ fun HomeScreen(
     val cacheThreshold by vm.cacheThreshold.collectAsState()
     var filter by remember { mutableStateOf(AppFilter.ALL) }
     var showA11yDisclosure by remember { mutableStateOf(false) }
-    var showPrivacyPending by remember { mutableStateOf(false) }
 
     fun openA11ySettings() {
         try {
@@ -250,21 +251,9 @@ fun HomeScreen(
                         onIncludeSystemAppsChange = vm::setIncludeSystemApps,
                         cacheThreshold = cacheThreshold,
                         onThresholdChange = vm::setCacheThreshold,
-                        onPrivacyPolicy = {
-                            if (AppLinks.privacyPolicyPublished) {
-                                try {
-                                    context.startActivity(
-                                        Intent(
-                                            Intent.ACTION_VIEW,
-                                            Uri.parse(AppLinks.PRIVACY_POLICY_URL)
-                                        )
-                                    )
-                                } catch (_: Exception) {
-                                }
-                            } else {
-                                showPrivacyPending = true
-                            }
-                        }
+                        themeMode = themeMode,
+                        onThemeModeChange = vm::setThemeMode,
+                        onOpenAbout = onOpenAbout
                     )
                 }
 
@@ -447,21 +436,6 @@ fun HomeScreen(
         )
     }
 
-    if (showPrivacyPending) {
-        AlertDialog(
-            onDismissRequest = { showPrivacyPending = false },
-            title = { Text(stringResource(R.string.privacy_policy)) },
-            text = { Text(stringResource(R.string.privacy_policy_pending_text)) },
-            confirmButton = {
-                TextButton(
-                    onClick = { showPrivacyPending = false },
-                    modifier = Modifier.heightIn(min = 48.dp)
-                ) {
-                    Text(stringResource(android.R.string.ok))
-                }
-            }
-        )
-    }
 }
 
 private enum class AppFilter { ALL, CACHED, RUNNING }
@@ -676,7 +650,9 @@ private fun SettingsSection(
     onIncludeSystemAppsChange: (Boolean) -> Unit,
     cacheThreshold: Long,
     onThresholdChange: (Long) -> Unit,
-    onPrivacyPolicy: () -> Unit
+    themeMode: String,
+    onThemeModeChange: (String) -> Unit,
+    onOpenAbout: () -> Unit
 ) {
     GroupCard {
         SwitchRow(
@@ -701,51 +677,29 @@ private fun SettingsSection(
             onSelect = onThresholdChange
         )
         GroupDivider()
-        // About rows live in the same grouped section.
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 56.dp)
-                .clickable(onClick = onPrivacyPolicy)
-                .padding(horizontal = 16.dp, vertical = 8.dp)
-        ) {
-            Text(
-                stringResource(R.string.privacy_policy),
-                style = MaterialTheme.typography.bodyLarge,
-                modifier = Modifier.weight(1f)
-            )
-            if (!AppLinks.privacyPolicyPublished) {
-                Text(
-                    stringResource(R.string.privacy_policy_pending),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.width(4.dp))
-            }
-            Icon(
-                Icons.Filled.KeyboardArrowRight,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
+        ThemeRow(
+            selected = themeMode,
+            enabled = !running,
+            onSelect = onThemeModeChange
+        )
         GroupDivider()
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 56.dp)
+                .clickable(onClick = onOpenAbout)
                 .padding(horizontal = 16.dp, vertical = 8.dp)
         ) {
             Text(
-                stringResource(R.string.version_label),
+                stringResource(R.string.about_title),
                 style = MaterialTheme.typography.bodyLarge,
                 modifier = Modifier.weight(1f)
             )
-            Text(
-                BuildConfig.VERSION_NAME,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+            Icon(
+                Icons.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }
@@ -833,6 +787,65 @@ private fun CleanAction(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp)
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ThemeRow(
+    selected: String,
+    enabled: Boolean,
+    onSelect: (String) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val options = listOf(
+        "system" to stringResource(R.string.theme_system),
+        "light" to stringResource(R.string.theme_light),
+        "dark" to stringResource(R.string.theme_dark)
+    )
+    val currentLabel = options.firstOrNull { it.first == selected }?.second
+        ?: stringResource(R.string.theme_system)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                stringResource(R.string.theme_title),
+                style = MaterialTheme.typography.bodyLarge
+            )
+            Text(
+                stringResource(R.string.theme_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Box {
+            TextButton(
+                onClick = { expanded = true },
+                enabled = enabled,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
+                Text(currentLabel)
+                Icon(Icons.Filled.ArrowDropDown, null)
+            }
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false }
+            ) {
+                options.forEach { (mode, label) ->
+                    DropdownMenuItem(
+                        text = { Text(label) },
+                        onClick = {
+                            expanded = false
+                            onSelect(mode)
+                        }
+                    )
+                }
             }
         }
     }

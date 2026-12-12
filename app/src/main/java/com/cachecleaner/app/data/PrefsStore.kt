@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -20,6 +21,7 @@ class PrefsStore(private val context: Context) {
     companion object {
         private val KEY_WHITELIST = stringSetPreferencesKey("whitelist")
         private val KEY_TURBO = booleanPreferencesKey("turbo")
+        private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
         private val KEY_INCLUDE_SYSTEM_APPS = booleanPreferencesKey("include_system_apps")
         private val KEY_A11Y_DISCLOSURE = booleanPreferencesKey("a11y_disclosure_accepted")
         private val KEY_LAST_STOPPED = longPreferencesKey("last_stopped_time")
@@ -114,6 +116,14 @@ class PrefsStore(private val context: Context) {
         context.prefs.edit { prefs ->
             prefs[KEY_MI_INVALID] = (prefs[KEY_MI_INVALID] ?: emptySet()) - pkgs.toSet()
         }
+    }
+
+    /** Theme choice: "system" (default), "light", or "dark". */
+    val themeMode: Flow<String> =
+        context.prefs.data.map { it[KEY_THEME_MODE] ?: "system" }
+
+    suspend fun setThemeMode(mode: String) {
+        context.prefs.edit { it[KEY_THEME_MODE] = mode }
     }
 
     suspend fun setTurbo(enabled: Boolean) {
