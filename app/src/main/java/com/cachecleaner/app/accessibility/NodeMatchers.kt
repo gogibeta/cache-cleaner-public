@@ -84,8 +84,11 @@ object NodeMatchers {
     fun isDeleteDataDialogText(text: String?): Boolean {
         if (text.isNullOrEmpty()) return false
         val t = text.lowercase(Locale.ROOT)
+        // Only phrases from the delete confirmation itself. NOT
+        // "clear storage"/"clear data": those are button labels on the
+        // Storage screen, and matching them made every attempt abort.
         return "delete app data" in t || "delete this app" in t ||
-            "permanently deleted" in t || "clear storage" in t ||
-            "clear data" in t || "erase all data" in t
+            "permanently deleted" in t || "erase all data" in t ||
+            "all app data will be deleted" in t
     }
 }

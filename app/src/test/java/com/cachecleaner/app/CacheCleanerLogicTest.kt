@@ -690,7 +690,7 @@ class CacheCleanerLogicTest {
                 "This app's data will be permanently deleted from this device"
             )
         )
-        assertTrue(NodeMatchers.isDeleteDataDialogText("Clear storage"))
+        assertFalse(NodeMatchers.isDeleteDataDialogText("Clear storage"))
         assertFalse(NodeMatchers.isDeleteDataDialogText("Clear cache?"))
         assertFalse(NodeMatchers.isDeleteDataDialogText("OK"))
         assertFalse(NodeMatchers.isDeleteDataDialogText(null))
