@@ -572,9 +572,9 @@ class CacheCleanerLogicTest {
         assertEquals("1.5 MB", formatBytes(3L * 524_288L))
         assertEquals("512 KB", formatBytes(512L * 1024L))
         assertEquals("7.0 KB", formatBytes(7L * 1024L))
-        assertEquals("0.0 KB", formatBytes(0L))
+        assertEquals("0 KB", formatBytes(0L))
         // Never negative.
-        assertEquals("0.0 KB", formatBytes(-100L))
+        assertEquals("0 KB", formatBytes(-100L))
     }
 
     // ---------- accessibility service state ----------
