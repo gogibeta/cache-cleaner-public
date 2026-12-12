@@ -99,6 +99,38 @@ object AutomationPolicy {
     fun dialogWatchdogMs(turbo: Boolean): Long =
         if (turbo) TURBO_DIALOG_WATCHDOG_MS else NORMAL_DIALOG_WATCHDOG_MS
 
+    // ---- polling cadence (first check is always immediate; these are
+    // the intervals between subsequent checks) ----
+
+    /** App-info screen poll interval. */
+    fun appInfoPollMs(turbo: Boolean): Long = if (turbo) 100L else 250L
+
+    /** Clear-cache button poll interval on the Storage screen. */
+    fun storagePollMs(turbo: Boolean): Long = if (turbo) 50L else 100L
+
+    /** Confirmation-dialog poll interval after the clear click. */
+    fun dialogPollMs(turbo: Boolean): Long = if (turbo) 50L else 100L
+
+    /**
+     * Earliest no-dialog early exit: after this long with no dialog and
+     * the Clear-cache button disabled/gone on a recognized screen, the
+     * cache is already cleared (a pending dialog leaves it enabled).
+     */
+    fun dialogEarlyExitMs(turbo: Boolean): Long = if (turbo) 200L else 300L
+
+    /**
+     * When to verify the clear click actually landed (vivo true-but-no-op
+     * check): button still enabled + no dialog at this point means the
+     * click did nothing and a gesture tap is tried.
+     */
+    fun gestureVerifyMs(turbo: Boolean): Long = if (turbo) 400L else 500L
+
+    /** Recheck interval while the Clear-cache button is disabled. */
+    fun disabledRecheckMs(turbo: Boolean): Long = if (turbo) 100L else 200L
+
+    /** Delay between ACTION_CLICK retries before gesture fallback. */
+    fun clickRetryMs(turbo: Boolean): Long = if (turbo) 150L else 300L
+
     /** Enable window-content-changed events on the given event-type mask. */
     fun withContentChanged(eventTypes: Int): Int =
         eventTypes or EVENT_WINDOW_CONTENT_CHANGED

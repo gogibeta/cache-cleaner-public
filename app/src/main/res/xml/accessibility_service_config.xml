@@ -8,7 +8,10 @@
      window-content-changed) is declared here once; the engine ignores events
      while no run is active, so there is no battery cost to the static mask.
      notificationTimeout=0: events are delivered immediately instead of being
-     throttled to one batch per 100 ms (turbo-mode speedup). -->
+     throttled to one batch per 100 ms (turbo-mode speedup).
+     canPerformGestures=true is required for the vivo/OriginOS gesture-tap
+     fallback (ACTION_CLICK returns true but does nothing there); without
+     it dispatchGesture is always cancelled and the fallback is dead. -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:description="@string/accessibility_service_description"
     android:accessibilityEventTypes="typeWindowStateChanged|typeViewScrolled|typeWindowContentChanged"
@@ -16,4 +19,4 @@
     android:notificationTimeout="0"
     android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows"
     android:canRetrieveWindowContent="true"
-    android:canPerformGestures="false" />
+    android:canPerformGestures="true" />

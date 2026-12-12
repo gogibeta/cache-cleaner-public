@@ -11,9 +11,9 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.cachecleaner.app.data.CacheFreedCalculator
 import com.cachecleaner.app.data.CacheStats
-import com.cachecleaner.app.data.FileLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -95,7 +95,6 @@ import kotlinx.coroutines.withTimeout
 class CacheClearEngine(private val appContext: Context) {
 
     interface Listener {
-        fun onLog(line: String)
         fun onProgress(done: Int, total: Int, currentPackage: String?)
         fun onFinished(result: RunResult)
     }
@@ -110,7 +109,13 @@ class CacheClearEngine(private val appContext: Context) {
          */
         val cacheFreedBytes: Long = 0L,
         /** Wall-clock time the run took, in milliseconds. */
-        val durationMs: Long = 0L
+        val durationMs: Long = 0L,
+        /**
+         * True when the run aborted because the accessibility service was
+         * lost mid-run and did not rebind in time. Unattempted packages
+         * are counted in [failed]; the UI shows the re-enable banner.
+         */
+        val serviceLost: Boolean = false
     )
 
     private enum class Stage { IDLE, WAIT_APP_INFO, WAIT_STORAGE, WAIT_DIALOG }
@@ -123,10 +128,24 @@ class CacheClearEngine(private val appContext: Context) {
     var currentPackage: String? = null
         private set
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    /**
+     * Engine scope. The exception handler is load-bearing: an uncaught
+     * exception in any engine coroutine would crash the process, and
+     * Android responds by disabling the accessibility service (the user
+     * then has to re-enable it by hand — the vivo "service stopped by
+     * itself" failure). Nothing may throw out of this scope.
+     */
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Main.immediate +
+            CoroutineExceptionHandler { _, _ -> }
+    )
     private var job: kotlinx.coroutines.Job? = null
     private var listener: Listener? = null
     private var turbo = false
+
+    /** Set when the service is lost mid-run and does not rebind in time. */
+    @Volatile
+    private var serviceLostAbort = false
 
     private var stage = Stage.IDLE
     private var targetPkg = ""
@@ -144,7 +163,6 @@ class CacheClearEngine(private val appContext: Context) {
     private var appInfoActionStarted = false
     private var clearCacheActionStarted = false
     private var dialogActionStarted = false
-    private var transientWaitLogged = false
     /**
      * Window ids handled by the previous attempt. The next package's App
      * info may reuse the same Settings window; events from it are only
@@ -171,7 +189,6 @@ class CacheClearEngine(private val appContext: Context) {
      * so the button is often absent from the first window event.
      */
     private var storageWatchdog: kotlinx.coroutines.Job? = null
-    private var storageWaitLogged = false
     /**
      * Watchdog for "the Storage click succeeded but the Storage screen
      * never appeared". Phone logs show this happening (click result=true,
@@ -212,26 +229,24 @@ class CacheClearEngine(private val appContext: Context) {
         if (running) {
             // Never silently drop a new request or swap listeners mid-run:
             // the caller must wait for (or cancel) the current run.
-            FileLogger.log("engine", "start requested while already running, ignored")
             return false
         }
         val service = CacheAccessService.instance
-        FileLogger.log(
-            "engine", "start requested",
-            data = mapOf(
-                "packages" to packages.size.toString(),
-                "turbo" to turbo.toString(),
-                "service_connected" to (service != null).toString(),
-                "miui" to miui.toString()
-            )
-        )
         if (service == null) {
-            listener.onLog("Accessibility service is enabled but not connected yet. Please wait a moment and try again.")
-            listener.onFinished(RunResult(emptyList(), packages.toList(), emptyList()))
+            // Enabled but not connected (or disabled): fail fast with the
+            // service-lost flag so the UI shows the re-enable banner
+            // instead of hanging on a dead run.
+            listener.onFinished(
+                RunResult(
+                    emptyList(), packages.distinct(), emptyList(),
+                    serviceLost = true
+                )
+            )
             return false
         }
         this.listener = listener
         this.turbo = turbo
+        serviceLostAbort = false
         running = true
         handledWindowIds.clear()
         settingsTextCache.clear()
@@ -271,11 +286,21 @@ class CacheClearEngine(private val appContext: Context) {
         block: suspend kotlinx.coroutines.CoroutineScope.() -> Unit
     ): kotlinx.coroutines.Job {
         val parent = job
-        return if (parent != null) {
-            scope.launch(parent) { if (attemptGate.isCurrent(epoch)) block() }
-        } else {
-            scope.launch { if (attemptGate.isCurrent(epoch)) block() }
+        val guarded: suspend kotlinx.coroutines.CoroutineScope.() -> Unit = {
+            if (attemptGate.isCurrent(epoch)) {
+                try {
+                    block()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Attempt work must never crash the process (Android
+                    // disables the accessibility service on crash). The
+                    // attempt watchdog bounds the package either way.
+                }
+            }
         }
+        return if (parent != null) scope.launch(parent) { guarded() }
+        else scope.launch { guarded() }
     }
 
     /** True while [epoch] is the live attempt and its signal is pending. */
@@ -296,33 +321,69 @@ class CacheClearEngine(private val appContext: Context) {
         val failed = mutableListOf<String>()
         val skipped = mutableListOf<String>()
         val cacheBefore = mutableMapOf<String, Long>()
-        for ((index, pkg) in queue.withIndex()) {
-            if (!running) break
-            targetPkg = pkg
-            currentPackage = pkg
-            listener?.onProgress(index, queue.size, pkg)
-            listener?.onLog("# ${index + 1}/${queue.size} ${appLabel(pkg)}")
-            cacheBefore[pkg] = withContext(Dispatchers.IO) { cacheStats.cacheBytes(pkg) }
-            when (val outcome = cleanOnePackage(pkg)) {
-                PackageOutcome.CLEANED -> {
-                    cleaned += pkg
-                    listener?.onLog("Cache cleared for ${appLabel(pkg)}")
+        // Overlap stats measurement with navigation: the next package's
+        // "before" size is measured while the current one cleans. It is
+        // still measured before that package's own clear, so the freed
+        // delta stays honest (cache written in between only makes the
+        // reported freed amount conservative, never inflated).
+        var nextBefore: kotlinx.coroutines.Deferred<Long>? = null
+        try {
+            for ((index, pkg) in queue.withIndex()) {
+                if (!running) break
+                targetPkg = pkg
+                currentPackage = pkg
+                listener?.onProgress(index, queue.size, pkg)
+                val prefetched = nextBefore
+                nextBefore = null
+                cacheBefore[pkg] = try {
+                    prefetched?.await()
+                        ?: withContext(Dispatchers.IO) { cacheStats.cacheBytes(pkg) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    0L
                 }
-                PackageOutcome.SKIPPED -> {
-                    skipped += pkg
-                    listener?.onLog("Skipped ${appLabel(pkg)}")
+                if (index + 1 < queue.size) {
+                    val nextPkg = queue[index + 1]
+                    nextBefore = scope.async(Dispatchers.IO) {
+                        try {
+                            cacheStats.cacheBytes(nextPkg)
+                        } catch (_: Exception) {
+                            0L
+                        }
+                    }
                 }
-                PackageOutcome.FAILED -> {
-                    failed += pkg
-                    listener?.onLog("Could not clear cache for ${appLabel(pkg)}")
+                when (cleanOnePackage(pkg)) {
+                    PackageOutcome.CLEANED -> cleaned += pkg
+                    PackageOutcome.SKIPPED -> skipped += pkg
+                    PackageOutcome.FAILED -> failed += pkg
+                }
+                currentPackage = null
+                if (serviceLostAbort) {
+                    // Service died and did not rebind: abort gracefully
+                    // instead of burning a timeout per remaining package.
+                    // Unattempted packages count as failed so the summary
+                    // sums to the queue; the UI shows the re-enable banner.
+                    failed += queue.subList(index + 1, queue.size)
+                    break
+                }
+                if (running && index < queue.size - 1) {
+                    val delayMs = AutomationPolicy.interDelayMs(turbo)
+                    if (delayMs > 0) delay(delayMs)
                 }
             }
-            currentPackage = null
-            if (running && index < queue.size - 1) {
-                val delayMs = AutomationPolicy.interDelayMs(turbo)
-                FileLogger.log("engine", "inter-package delay ${delayMs}ms before ${queue[index + 1]}")
-                delay(delayMs)
+        } catch (e: CancellationException) {
+            nextBefore?.cancel()
+            throw e
+        } catch (_: Exception) {
+            // Never crash the process (Android disables the accessibility
+            // service on crash): report what completed, fail the rest.
+            val done = cleaned.size + failed.size + skipped.size
+            if (done < queue.size) {
+                failed += queue.subList(done, queue.size)
             }
+        } finally {
+            nextBefore?.cancel()
         }
         listener?.onProgress(queue.size, queue.size, null)
         // Freed space: per cleaned package, before minus after (clamped).
@@ -330,29 +391,30 @@ class CacheClearEngine(private val appContext: Context) {
         if (cleaned.isNotEmpty()) {
             // Brief settle so StorageStats reflects the last clear before
             // measuring "after" (stats can lag the deletion slightly).
-            delay(400)
-            // After-sizes measured in parallel (one binder call each);
-            // before-sizes were measured per package just before its
-            // attempt, so the delta is not polluted by cache written
-            // while earlier packages were cleaning.
-            val after = withContext(Dispatchers.IO) {
-                coroutineScope {
-                    cleaned.map { pkg ->
-                        async { pkg to cacheStats.cacheBytes(pkg) }
-                    }.awaitAll().toMap()
+            delay(if (turbo) 250 else 400)
+            // After-sizes measured in parallel (one binder call each).
+            val after = try {
+                withContext(Dispatchers.IO) {
+                    coroutineScope {
+                        cleaned.map { pkg ->
+                            async { pkg to cacheStats.cacheBytes(pkg) }
+                        }.awaitAll().toMap()
+                    }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyMap()
             }
             freed = CacheFreedCalculator.freedBytes(cleaned, cacheBefore, after)
         }
         val durationMs = System.currentTimeMillis() - t0
-        FileLogger.log(
-            "engine", "run finished",
-            data = mapOf(
-                "cache_freed_mb" to (freed / 1_048_576L).toString(),
-                "duration_s" to (durationMs / 1000L).toString()
+        listener?.onFinished(
+            RunResult(
+                cleaned, failed, skipped, freed, durationMs,
+                serviceLost = serviceLostAbort
             )
         )
-        listener?.onFinished(RunResult(cleaned, failed, skipped, freed, durationMs))
     }
 
     private fun finish() {
@@ -373,24 +435,60 @@ class CacheClearEngine(private val appContext: Context) {
      * the service down ~0.1 s after App info opens).
      */
     fun onServiceUnbound() {
-        val s = attemptSignal
-        if (!running || s == null || s.isCompleted) return
-        FileLogger.log(
-            "engine", "service unbound mid-run, waiting for rebind",
-            data = mapOf("pkg" to targetPkg)
-        )
-        listener?.onLog("  [dbg] service unbound mid-run, waiting for rebind")
-        rebindSignal = CompletableDeferred()
-        s.complete(AttemptSignal.SERVICE_LOST)
+        try {
+            val s = attemptSignal
+            if (!running || s == null || s.isCompleted) return
+            rebindSignal = CompletableDeferred()
+            s.complete(AttemptSignal.SERVICE_LOST)
+        } catch (_: Exception) {
+        }
     }
 
     /** Called by [CacheAccessService.onServiceConnected] on the main thread. */
     fun onServiceRebound() {
-        val rs = rebindSignal
-        if (rs != null && !rs.isCompleted) {
-            FileLogger.log("engine", "service rebound")
-            rs.complete(Unit)
+        try {
+            val rs = rebindSignal
+            if (rs != null && !rs.isCompleted) {
+                rs.complete(Unit)
+            }
+        } catch (_: Exception) {
         }
+    }
+
+    /**
+     * Bounded wait for the accessibility service to rebind after a loss.
+     * Returns true if it came back (caller retries the package), false if
+     * the wait timed out — the run then aborts gracefully with
+     * [RunResult.serviceLost] instead of timing out package by package.
+     */
+    private suspend fun waitForRebind(): Boolean {
+        // The service may already be back (fast rebind raced us here).
+        if (CacheAccessService.instance != null) return true
+        val rs = rebindSignal ?: CompletableDeferred<Unit>().also { rebindSignal = it }
+        val rebound = try {
+            // Slice the wait and re-check the instance: a rebind that
+            // raced the deferred creation above must not cost the full
+            // timeout.
+            val deadline = SystemClock.uptimeMillis() + REBIND_WAIT_MS
+            var back = false
+            while (!back && SystemClock.uptimeMillis() < deadline) {
+                back = try {
+                    withTimeout(500) { rs.await() }
+                    true
+                } catch (_: TimeoutCancellationException) {
+                    CacheAccessService.instance != null
+                }
+            }
+            back
+        } catch (e: CancellationException) {
+            // Run was cancelled while waiting — propagate, don't
+            // silently fail the package.
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+        rebindSignal = null
+        return rebound
     }
 
     // ------------------------------------------------------------ one package
@@ -405,8 +503,6 @@ class CacheClearEngine(private val appContext: Context) {
             clearCacheClicked = false
             scrollTries = 0
             storageScreenSeen = false
-            storageWaitLogged = false
-            transientWaitLogged = false
             appInfoActionStarted = false
             clearCacheActionStarted = false
             dialogActionStarted = false
@@ -421,6 +517,19 @@ class CacheClearEngine(private val appContext: Context) {
             staleWindowIds = handledWindowIds.toSet()
             handledWindowIds.clear()
             attemptSignal = CompletableDeferred()
+            if (CacheAccessService.instance == null) {
+                // Service died between packages (or never rebound after a
+                // previous loss): bounded rebind wait, then abort the run
+                // gracefully — never open App info through the background
+                // app context and burn a watchdog per package.
+                if (waitForRebind()) {
+                    retried = true
+                    handledWindowIds.clear()
+                    continue
+                }
+                serviceLostAbort = true
+                return PackageOutcome.FAILED
+            }
             openAppDetails(pkg, epoch)
             startAppInfoPolling(epoch)
             val signal = try {
@@ -438,69 +547,27 @@ class CacheClearEngine(private val appContext: Context) {
             // Attempt decided: stop its pollers/watchdogs so they cannot
             // act on the retry / next package.
             cancelAttemptJobs()
-            FileLogger.log(
-                "engine", "attempt signal for $pkg",
-                data = mapOf(
-                    "signal" to signal.toString(),
-                    "retried" to retried.toString()
-                )
-            )
             if (signal == AttemptSignal.SERVICE_LOST) {
                 // The accessibility service was torn down mid-attempt.
-                // Wait for the rebind (vivo can take up to ~60 s), then
-                // retry this package from a clean App info open.
-                val rs = rebindSignal
-                val waitStart = SystemClock.uptimeMillis()
-                val rebound = if (rs == null) {
-                    false
-                } else try {
-                    withTimeout(REBIND_WAIT_MS) { rs.await() }
-                    true
-                } catch (_: TimeoutCancellationException) {
-                    false
-                } catch (e: CancellationException) {
-                    // Run was cancelled while waiting — propagate, don't
-                    // silently fail the package.
-                    throw e
-                } catch (_: Exception) {
-                    false
-                }
-                val waitedMs = SystemClock.uptimeMillis() - waitStart
-                rebindSignal = null
-                if (rebound) {
-                    listener?.onLog("  [dbg] service rebound after ${waitedMs}ms, retrying ${appLabel(pkg)}")
-                    FileLogger.log(
-                        "engine", "service rebound, retrying package",
-                        data = mapOf("pkg" to pkg, "waited_ms" to waitedMs.toString())
-                    )
+                // Bounded wait for the rebind (vivo logs show 6-56 s),
+                // then retry this package from a clean App info open. If
+                // it never comes back, abort the whole run gracefully:
+                // remaining packages would each burn a watchdog on a dead
+                // service, and the user needs the re-enable banner, not a
+                // silent hang.
+                if (waitForRebind()) {
                     retried = true
                     handledWindowIds.clear()
                     continue
                 }
-                listener?.onLog("  [dbg] service did not rebound in ${waitedMs}ms, failing ${appLabel(pkg)}")
-                FileLogger.log(
-                    "engine", "service did not rebound, failing package",
-                    data = mapOf("pkg" to pkg, "waited_ms" to waitedMs.toString())
-                )
+                serviceLostAbort = true
                 return PackageOutcome.FAILED
             }
             when (val step = nextStep(signal, retried, miui)) {
                 is Step.Terminal -> {
-                    if (step.outcome != PackageOutcome.CLEANED) {
-                        listener?.onLog("  [dbg] giving up on ${appLabel(pkg)} (signal=$signal)")
-                    }
-                    FileLogger.log(
-                        "engine", "package terminal",
-                        data = mapOf(
-                            "pkg" to pkg,
-                            "outcome" to step.outcome.toString(),
-                            "signal" to signal.toString()
-                        )
-                    )
                     return step.outcome
                 }
                 Step.Retry -> {
-                    listener?.onLog("  [dbg] retrying ${appLabel(pkg)} (signal=$signal)")
                     retried = true
                     handledWindowIds.clear()
                 }
@@ -522,20 +589,13 @@ class CacheClearEngine(private val appContext: Context) {
         // activities; opening through the system-bound accessibility
         // service does not have this problem.
         val service = CacheAccessService.instance
-        var usedService = false
         try {
             if (service != null) {
                 service.startActivityForAutomation(intent)
-                usedService = true
             } else {
                 appContext.startActivity(intent)
             }
-            FileLogger.log(
-                "engine", "App info opened for $pkg",
-                data = mapOf("via_a11y_service" to usedService.toString())
-            )
-        } catch (e: Exception) {
-            FileLogger.logException("engine", "openAppDetails($pkg)", e)
+        } catch (_: Exception) {
             completeAttempt(AttemptSignal.TIMEOUT, epoch)
         }
     }
@@ -554,6 +614,10 @@ class CacheClearEngine(private val appContext: Context) {
      *   are skipped via [handledWindowIds].
      */
     fun onAccessibilityEvent(event: AccessibilityEvent) {
+        // Nothing may throw out of event handling: Android disables an
+        // accessibility service whose callbacks crash, and the user then
+        // has to re-enable it by hand.
+        try {
         if (!running) return
         val type = event.eventType
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
@@ -561,17 +625,6 @@ class CacheClearEngine(private val appContext: Context) {
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) return
         val eventPkg = event.packageName?.toString() ?: return
-        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            val cls = try { event.className?.toString() } catch (_: Exception) { null }
-            FileLogger.log(
-                "engine", "window-state-changed",
-                data = mapOf(
-                    "pkg" to eventPkg,
-                    "class" to (cls ?: "?"),
-                    "stage" to stage.toString()
-                )
-            )
-        }
         if (!isSettingsHost(eventPkg)) return
         val epoch = attemptGate.current()
         if (!isCurrentAttempt(epoch)) return
@@ -604,6 +657,8 @@ class CacheClearEngine(private val appContext: Context) {
             }
         } catch (_: Exception) {
         }
+        } catch (_: Exception) {
+        }
     }
 
     /**
@@ -616,8 +671,12 @@ class CacheClearEngine(private val appContext: Context) {
     private fun startAppInfoPolling(epoch: Int) {
         if (appInfoPollJob?.isActive == true) return
         appInfoPollJob = launchAttempt(epoch) {
+            var firstPoll = true
             while (isCurrentAttempt(epoch) && stage == Stage.WAIT_APP_INFO) {
-                delay(APP_INFO_POLL_MS)
+                // Immediate first check (App info may already be up);
+                // then poll at the mode cadence.
+                if (!firstPoll) delay(AutomationPolicy.appInfoPollMs(turbo))
+                firstPoll = false
                 if (!isCurrentAttempt(epoch) || stage != Stage.WAIT_APP_INFO) break
                 val root = activeRoot() ?: continue
                 try {
@@ -689,12 +748,11 @@ class CacheClearEngine(private val appContext: Context) {
                 }
                 if (result) {
                     if (attempt > 0) {
-                        listener?.onLog("  [dbg] click succeeded on retry ${attempt + 1}")
                     }
                     return true
                 }
                 if (attempt < CLICK_MAX_TRIES - 1) {
-                    delay(CLICK_RETRY_DELAY_MS)
+                    delay(AutomationPolicy.clickRetryMs(turbo))
                     // Refresh first; if the node went stale (or refresh is
                     // not enough), re-find the control from a fresh tree.
                     val refreshed = try { current.refresh() } catch (_: Exception) { false }
@@ -719,7 +777,6 @@ class CacheClearEngine(private val appContext: Context) {
             // ACTION_CLICK failed. On vivo/OriginOS, fall back to gesture
             // tap (SD Maid's fix for the silent-click quirk).
             if (isVivo()) {
-                listener?.onLog("  [dbg] ACTION_CLICK failed, trying gesture tap (vivo)")
                 return gestureTap(current)
             }
             return false
@@ -741,7 +798,6 @@ class CacheClearEngine(private val appContext: Context) {
             node.getBoundsInScreen(bounds)
             // Refuse degenerate bounds (SD Maid defense-in-depth).
             if (bounds.isEmpty() || bounds.width() < 2 || bounds.height() < 2) {
-                listener?.onLog("  [dbg] gesture tap refused: empty bounds")
                 return false
             }
             val x = bounds.centerX().toFloat()
@@ -755,7 +811,6 @@ class CacheClearEngine(private val appContext: Context) {
                 .build()
             val service = CacheAccessService.instance ?: return false
             val dispatched = withContext(Dispatchers.Main) {
-                var result = false
                 val latch = CompletableDeferred<Boolean>()
                 service.dispatchGesture(gesture,
                     object : AccessibilityService.GestureResultCallback() {
@@ -772,10 +827,8 @@ class CacheClearEngine(private val appContext: Context) {
                     false
                 }
             }
-            listener?.onLog("  [dbg] gesture tap dispatched, result=$dispatched")
             dispatched
-        } catch (e: Exception) {
-            FileLogger.logException("engine", "gestureTap", e)
+        } catch (_: Exception) {
             false
         }
     }
@@ -816,18 +869,11 @@ class CacheClearEngine(private val appContext: Context) {
         // clicking the wrong screen or failing STORAGE_MISSING at once.
         val evidence = storage != null || hasAppInfoEvidence(root, eventPkg) ||
             targetLabelPresent(root)
-        if (!evidence) {
-            if (!transientWaitLogged) {
-                transientWaitLogged = true
-                listener?.onLog("  [dbg] Settings screen not recognized as App info yet, waiting")
-            }
-            return
-        }
+        if (!evidence) return
         // Some OEM App info screens show "Clear cache" directly: click it
         // and skip the Storage step (reference SKIP_NEXT_STEP).
         if (direct != null) {
             appInfoActionStarted = true
-            listener?.onLog("  [dbg] Clear-cache button found directly on App info, clicking")
             markHandled(direct)
             clickClearCache(direct, eventPkg, epoch)
             return
@@ -837,17 +883,8 @@ class CacheClearEngine(private val appContext: Context) {
             // reference's scroll handler, then give up after MAX_SCROLLS.
             if (scrollTries < MAX_SCROLLS && tryScrollForward(root)) {
                 scrollTries++
-                listener?.onLog("  [dbg] Storage row not visible, scrolling ($scrollTries/$MAX_SCROLLS)")
                 return
             }
-            // Log what IS on screen so we can diagnose why Storage wasn't
-            // found (e.g. different label on this OEM).
-            val visibleTexts = collectRowTexts(root).take(20)
-            listener?.onLog("  [dbg] Storage row not found on App info")
-            FileLogger.log(
-                "engine", "storage row not found, visible rows",
-                data = mapOf("pkg" to targetPkg, "rows" to visibleTexts.joinToString(" | "))
-            )
             completeAttempt(AttemptSignal.STORAGE_MISSING, epoch)
             return
         }
@@ -855,14 +892,12 @@ class CacheClearEngine(private val appContext: Context) {
         markHandled(storage)
         try {
             if (!storage.isEnabled) {
-                listener?.onLog("  [dbg] Storage row found but DISABLED")
                 completeAttempt(AttemptSignal.STORAGE_MISSING, epoch)
                 return
             }
-            listener?.onLog("  [dbg] Storage row found, clicking")
             val node = storage
             launchAttempt(epoch) {
-                delay(AutomationPolicy.preClickDelayMs(turbo))
+                AutomationPolicy.preClickDelayMs(turbo).let { if (it > 0) delay(it) }
                 if (!isCurrentAttempt(epoch) || stage != Stage.WAIT_APP_INFO) {
                     try { node.recycle() } catch (_: Exception) {}
                     return@launchAttempt
@@ -875,13 +910,11 @@ class CacheClearEngine(private val appContext: Context) {
                     try { node.recycle() } catch (_: Exception) {}
                 }
                 if (!isCurrentAttempt(epoch)) return@launchAttempt
-                listener?.onLog("  [dbg] Storage click dispatched, result=$clickResult")
                 if (!clickResult) {
                     // The click didn't land (stale node, not yet laid out).
                     // Don't advance to WAIT_STORAGE — the Storage screen will
                     // never open. Fail this attempt with a retryable signal
                     // so the package is reopened from a clean App info.
-                    listener?.onLog("  [dbg] Storage click failed, retrying package")
                     completeAttempt(AttemptSignal.STORAGE_MISSING, epoch)
                     return@launchAttempt
                 }
@@ -951,10 +984,6 @@ class CacheClearEngine(private val appContext: Context) {
             storageOpenWatchdog = null
         }
         if (button == null) {
-            if (evidence && !storageWaitLogged) {
-                storageWaitLogged = true
-                listener?.onLog("  [dbg] Storage screen shown, polling for Clear-cache button")
-            }
             startStoragePolling(epoch)
             if (evidence) startStorageWatchdog(epoch)
             return
@@ -968,7 +997,6 @@ class CacheClearEngine(private val appContext: Context) {
         storagePollJob?.cancel()
         storagePollJob = null
         markHandled(button)
-        listener?.onLog("  [dbg] Clear-cache button found, clicking")
         clickClearCache(button, eventPkg, epoch)
     }
 
@@ -985,9 +1013,9 @@ class CacheClearEngine(private val appContext: Context) {
         storagePollJob = launchAttempt(epoch) {
             var firstPoll = true
             while (isCurrentAttempt(epoch) && stage == Stage.WAIT_STORAGE) {
-                // First check quickly (screen may already be present),
-                // then every 100 ms.
-                delay(if (firstPoll) 50 else 100)
+                // Immediate first check (screen may already be present),
+                // then poll at the mode cadence.
+                if (!firstPoll) delay(AutomationPolicy.storagePollMs(turbo))
                 firstPoll = false
                 if (!isCurrentAttempt(epoch) || stage != Stage.WAIT_STORAGE) break
                 val root = activeRoot() ?: continue
@@ -1012,7 +1040,6 @@ class CacheClearEngine(private val appContext: Context) {
                         storageOpenWatchdog = null
                         storagePollJob = null
                         markHandled(button)
-                        listener?.onLog("  [dbg] Clear-cache button found via polling, clicking")
                         clickClearCache(button, pkg, epoch)
                         return@launchAttempt
                     }
@@ -1023,10 +1050,6 @@ class CacheClearEngine(private val appContext: Context) {
                         storageScreenSeen = true
                         storageOpenWatchdog?.cancel()
                         storageOpenWatchdog = null
-                        if (!storageWaitLogged) {
-                            storageWaitLogged = true
-                            listener?.onLog("  [dbg] Storage screen shown, polling for Clear-cache button")
-                        }
                         startStorageWatchdog(epoch)
                     }
                 } catch (_: Exception) {
@@ -1047,8 +1070,6 @@ class CacheClearEngine(private val appContext: Context) {
         storageWatchdog = launchAttempt(epoch) {
             delay(AutomationPolicy.STORAGE_SETTLE_TIMEOUT_MS)
             if (isCurrentAttempt(epoch) && stage == Stage.WAIT_STORAGE) {
-                listener?.onLog("  [dbg] Clear-cache button never appeared, giving up")
-                FileLogger.log("engine", "storage settle timeout, Clear-cache button not found")
                 completeAttempt(AttemptSignal.CLEAR_CACHE_MISSING, epoch)
             }
         }
@@ -1093,8 +1114,6 @@ class CacheClearEngine(private val appContext: Context) {
             if (!isCurrentAttempt(epoch) || stage != Stage.WAIT_STORAGE) {
                 return@launchAttempt
             }
-            listener?.onLog("  [dbg] Storage screen never opened after click, going back")
-            FileLogger.log("engine", "storage open timeout, pressing back")
             try {
                 withContext(Dispatchers.Main) {
                     CacheAccessService.instance?.performGlobalAction(
@@ -1138,7 +1157,6 @@ class CacheClearEngine(private val appContext: Context) {
                 val clearDataState = clearDataEnabledState(eventPkg)
                 if (clearDataState == true) {
                     try { node.recycle() } catch (_: Exception) {}
-                    listener?.onLog("  [dbg] Clear-cache button disabled, already clean, skipping")
                     completeAttempt(AttemptSignal.SKIPPED_CLEAN, epoch)
                     return@launchAttempt
                 }
@@ -1147,19 +1165,16 @@ class CacheClearEngine(private val appContext: Context) {
                     if (clearDataState == false) {
                         // Clear storage/data exists but is also disabled:
                         // sizes never finished computing, state unknown.
-                        listener?.onLog("  [dbg] Clear-cache button stayed disabled while sizes unknown, retrying package")
                         completeAttempt(AttemptSignal.CLEAR_CACHE_MISSING, epoch)
                     } else {
                         // No Clear storage/data control on this screen
                         // (direct-button OEM App info) and the button stayed
                         // disabled for the whole settle window: zero cache.
-                        listener?.onLog("  [dbg] Clear-cache button persistently disabled, already clean, skipping")
                         completeAttempt(AttemptSignal.SKIPPED_CLEAN, epoch)
                     }
                     return@launchAttempt
                 }
-                listener?.onLog("  [dbg] Clear-cache disabled, size calc may be in progress, waiting")
-                delay(200)
+                delay(AutomationPolicy.disabledRecheckMs(turbo))
                 val fresh = refindClearCacheButton(eventPkg)
                 if (fresh != null) {
                     try { node.recycle() } catch (_: Exception) {}
@@ -1168,7 +1183,7 @@ class CacheClearEngine(private val appContext: Context) {
                     try { node.refresh() } catch (_: Exception) {}
                 }
             }
-            delay(AutomationPolicy.preClickDelayMs(turbo))
+            AutomationPolicy.preClickDelayMs(turbo).let { if (it > 0) delay(it) }
             if (!isCurrentAttempt(epoch)) {
                 try { node.recycle() } catch (_: Exception) {}
                 return@launchAttempt
@@ -1180,9 +1195,7 @@ class CacheClearEngine(private val appContext: Context) {
             }
             try { node.recycle() } catch (_: Exception) {}
             if (!isCurrentAttempt(epoch)) return@launchAttempt
-            listener?.onLog("  [dbg] Clear-cache click dispatched, result=$clickResult")
             if (!clickResult) {
-                listener?.onLog("  [dbg] Clear-cache click failed, retrying package")
                 completeAttempt(AttemptSignal.CLEAR_CACHE_MISSING, epoch)
                 return@launchAttempt
             }
@@ -1202,7 +1215,7 @@ class CacheClearEngine(private val appContext: Context) {
             while (isCurrentAttempt(epoch) && stage == Stage.WAIT_DIALOG &&
                 SystemClock.uptimeMillis() < dialogDeadline
             ) {
-                delay(if (firstDialogPoll) 50 else 100)
+                if (!firstDialogPoll) delay(AutomationPolicy.dialogPollMs(turbo))
                 firstDialogPoll = false
                 if (!isCurrentAttempt(epoch) || stage != Stage.WAIT_DIALOG) break
                 val dialogRoot = activeRoot()
@@ -1215,7 +1228,6 @@ class CacheClearEngine(private val appContext: Context) {
                                 return@launchAttempt
                             }
                             markHandled(ok)
-                            listener?.onLog("  [dbg] dialog found via polling, clicking OK")
                             val okClicked = try {
                                 robustClick(ok) { refindDialogOkButton() }
                             } catch (_: Exception) {
@@ -1230,7 +1242,6 @@ class CacheClearEngine(private val appContext: Context) {
                                 // Dialog still up and OK did not land: do
                                 // not report cleaned. Retry reopens App
                                 // info from a clean state.
-                                listener?.onLog("  [dbg] dialog OK click failed, retrying package")
                                 completeAttempt(AttemptSignal.CLEAR_CACHE_MISSING, epoch)
                             }
                             return@launchAttempt
@@ -1242,7 +1253,9 @@ class CacheClearEngine(private val appContext: Context) {
                         // would leave the button enabled behind it. This
                         // avoids paying the full dialog watchdog
                         // (600 ms turbo / 2500 ms normal) per package.
-                        if (SystemClock.uptimeMillis() - clickAt >= 300) {
+                        if (SystemClock.uptimeMillis() - clickAt >=
+                                AutomationPolicy.dialogEarlyExitMs(turbo)
+                            ) {
                             val pkg = dialogRoot.packageName?.toString() ?: ""
                             if (isSettingsHost(pkg) &&
                                 (hasStorageEvidence(dialogRoot, pkg) ||
@@ -1254,7 +1267,6 @@ class CacheClearEngine(private val appContext: Context) {
                                     try { !btn.isEnabled } catch (_: Exception) { false }
                                 try { btn?.recycle() } catch (_: Exception) {}
                                 if (done) {
-                                    listener?.onLog("  [dbg] cache cleared, button disabled/gone, no dialog")
                                     completeAttempt(AttemptSignal.CACHE_CLEARED, epoch)
                                     return@launchAttempt
                                 }
@@ -1265,7 +1277,7 @@ class CacheClearEngine(private val appContext: Context) {
                         try { dialogRoot.recycle() } catch (_: Exception) {}
                     }
                 }
-                // Post-click verification (vivo true-but-no-op): ~500 ms
+                // Post-click verification (vivo true-but-no-op): 400/500 ms
                 // after the click, if no dialog appeared and a fresh
                 // Clear-cache button is still enabled, the click did not
                 // take effect — gesture-tap the fresh button once, then
@@ -1273,7 +1285,8 @@ class CacheClearEngine(private val appContext: Context) {
                 // matters: tapping button bounds behind a dialog could
                 // hit the dialog instead.
                 if (!gestureTried && isVivo() &&
-                    SystemClock.uptimeMillis() - clickAt >= 500
+                    SystemClock.uptimeMillis() - clickAt >=
+                    AutomationPolicy.gestureVerifyMs(turbo)
                 ) {
                     gestureTried = true
                     val freshButton = refindClearCacheButton(eventPkg)
@@ -1283,14 +1296,12 @@ class CacheClearEngine(private val appContext: Context) {
                         false
                     }
                     if (freshButton != null && stillEnabled) {
-                        listener?.onLog("  [dbg] button still enabled after click, trying gesture tap")
                         markHandled(freshButton)
                         val tapped = try {
                             gestureTap(freshButton)
                         } catch (_: Exception) {
                             false
                         }
-                        listener?.onLog("  [dbg] gesture tap fallback result=$tapped")
                         // Give a dialog triggered by the gesture a bounded
                         // window (early exit above usually ends sooner).
                         dialogDeadline = maxOf(
@@ -1298,13 +1309,11 @@ class CacheClearEngine(private val appContext: Context) {
                             SystemClock.uptimeMillis() + 600
                         )
                     } else {
-                        listener?.onLog("  [dbg] gesture tap fallback: button gone or disabled")
                     }
                     try { freshButton?.recycle() } catch (_: Exception) {}
                 }
             }
             if (isCurrentAttempt(epoch) && stage == Stage.WAIT_DIALOG) {
-                listener?.onLog("  [dbg] no confirmation dialog appeared, finishing package")
                 completeAttempt(AttemptSignal.CACHE_CLEARED, epoch)
             }
         }
@@ -1380,10 +1389,9 @@ class CacheClearEngine(private val appContext: Context) {
             return
         }
         markHandled(ok)
-        listener?.onLog("  [dbg] confirmation dialog OK found, clicking")
         stage = Stage.IDLE
         launchAttempt(epoch) {
-            delay(AutomationPolicy.preClickDelayMs(turbo))
+            AutomationPolicy.preClickDelayMs(turbo).let { if (it > 0) delay(it) }
             if (!isCurrentAttempt(epoch)) {
                 try { ok.recycle() } catch (_: Exception) {}
                 return@launchAttempt
@@ -1396,7 +1404,6 @@ class CacheClearEngine(private val appContext: Context) {
                 try { ok.recycle() } catch (_: Exception) {}
             }
             if (!isCurrentAttempt(epoch)) return@launchAttempt
-            listener?.onLog("  [dbg] dialog OK click dispatched, result=$okClicked")
             // Only report cleaned when the confirmation actually landed;
             // a failed OK leaves the dialog up and the cache uncleared.
             completeAttempt(
@@ -1450,18 +1457,19 @@ class CacheClearEngine(private val appContext: Context) {
         }
         stage = next
         handledWindowIds.clear()
-        if (next == Stage.WAIT_STORAGE) {
-            storageWaitLogged = false
-        }
     }
 
     private fun tryScrollForward(root: AccessibilityNodeInfo): Boolean {
         // Try every scrollable node, not just the first: the first
         // scrollable in tree order may be a header/carousel that cannot
         // scroll forward, while the App-info list below it can.
+        // Node visits are capped: this runs on the main thread inside an
+        // accessibility callback, and an ANR gets the service killed.
         val deque = ArrayDeque<AccessibilityNodeInfo>()
         deque.add(root)
-        while (deque.isNotEmpty()) {
+        var visited = 0
+        while (deque.isNotEmpty() && visited < MAX_NODES_VISITED) {
+            visited++
             val n = deque.removeFirst()
             try {
                 if (n.isScrollable) {
@@ -1479,28 +1487,6 @@ class CacheClearEngine(private val appContext: Context) {
             }
         }
         return false
-    }
-
-    /**
-     * Collects the visible text of rows on the App info screen for
-     * diagnostics when the Storage row isn't found.
-     */
-    private fun collectRowTexts(root: AccessibilityNodeInfo): List<String> {
-        val out = mutableListOf<String>()
-        val deque = ArrayDeque<AccessibilityNodeInfo>()
-        deque.add(root)
-        while (deque.isNotEmpty() && out.size < 40) {
-            val n = deque.removeFirst()
-            try {
-                val t = n.text?.toString()?.trim()
-                if (!t.isNullOrEmpty() && t.length < 60) out.add(t)
-                for (i in 0 until n.childCount) {
-                    try { n.getChild(i)?.let { deque.add(it) } } catch (_: Exception) {}
-                }
-            } catch (_: Exception) {
-            }
-        }
-        return out.distinct()
     }
 
     // -------------------------------------------------------------- node find
@@ -1644,10 +1630,14 @@ class CacheClearEngine(private val appContext: Context) {
 
     /** All nodes in the tree carrying text or a content description. */
     private fun labeledNodes(root: AccessibilityNodeInfo): List<LabeledNode> {
+        // Capped BFS (see MAX_NODES_VISITED): Settings screens are far
+        // below the cap; a pathological tree must not ANR the service.
         val out = ArrayList<LabeledNode>()
         val deque = ArrayDeque<AccessibilityNodeInfo>()
         deque.add(root)
-        while (deque.isNotEmpty()) {
+        var visited = 0
+        while (deque.isNotEmpty() && visited < MAX_NODES_VISITED) {
+            visited++
             val n = deque.removeFirst()
             try {
                 val text = n.text?.toString()
@@ -1849,14 +1839,11 @@ class CacheClearEngine(private val appContext: Context) {
         /** Max scroll attempts looking for the Storage row. */
         private const val MAX_SCROLLS = 5
 
-        /** App-info poll interval while waiting for a recognizable screen. */
-        private const val APP_INFO_POLL_MS = 250L
+        /** Cap on node-tree walks on the main thread (ANR guard). */
+        private const val MAX_NODES_VISITED = 1500
 
         /** Max ACTION_CLICK attempts before falling back to gesture (bmx666). */
         private const val CLICK_MAX_TRIES = 3
-
-        /** Delay between click retries. */
-        private const val CLICK_RETRY_DELAY_MS = 300L
 
     }
 }

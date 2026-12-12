@@ -1,17 +1,32 @@
 package com.cachecleaner.app.accessibility
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Context
 import android.content.Intent
 import android.view.accessibility.AccessibilityEvent
-import com.cachecleaner.app.data.FileLogger
+import android.view.accessibility.AccessibilityManager
 
 /**
  * Accessibility service that powers the cache-clean automation.
  *
- * It does nothing on its own: [CacheClearEngine] enables aggressive event
- * monitoring only for the duration of a clean run
- * and every relevant event is forwarded to the engine, which performs the
- * actual Storage -> Clear cache -> OK clicks. Outside a run the service is idle.
+ * It does nothing on its own: every relevant event is forwarded to
+ * [CacheClearEngine], which performs the actual Storage -> Clear cache ->
+ * OK clicks during a user-started run. Outside a run the service is idle.
+ *
+ * Crash-proofing is a correctness requirement, not hygiene: if an
+ * accessibility service throws (or ANRs on the main thread), Android
+ * disables it and the user must manually re-enable it in Settings — on
+ * vivo/OriginOS this is exactly the "service stopped by itself" failure.
+ * Every callback here therefore swallows all exceptions, does no blocking
+ * or heavy work, and forwards to the engine, which applies the same rule
+ * to its own event handling and coroutines.
+ *
+ * The event types / flags / notification timeout are declared statically
+ * in accessibility_service_config.xml and are NEVER changed at runtime:
+ * calling setServiceInfo() makes the system unbind (then rebind) the
+ * service, which killed automation on the user's vivo within a second of
+ * every toggle. The engine ignores events while no run is active, so the
+ * static mask costs nothing when idle.
  */
 class CacheAccessService : AccessibilityService() {
 
@@ -20,32 +35,52 @@ class CacheAccessService : AccessibilityService() {
         var instance: CacheAccessService? = null
             private set
 
-        /** True if the user has enabled this service in system Settings. */
-        fun isEnabled(context: android.content.Context): Boolean {
+        /**
+         * True if the user has enabled this service in system Settings,
+         * whether or not the system has bound it yet. Checked through
+         * AccessibilityManager's enabled list, with the Settings.Secure
+         * list as a fallback (some OEM builds lag one or the other).
+         */
+        fun isEnabled(context: Context): Boolean {
             return try {
-                val expected = "${context.packageName}/${CacheAccessService::class.java.name}"
-                val enabled = android.provider.Settings.Secure.getString(
+                val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE)
+                    as? AccessibilityManager
+                val listed = am?.getEnabledAccessibilityServiceList(
+                    android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK
+                ).orEmpty().any { info ->
+                    A11yStateLogic.matchesServiceId(
+                        info.id, context.packageName, CacheAccessService::class.java.name
+                    )
+                }
+                if (listed) return true
+                val secure = android.provider.Settings.Secure.getString(
                     context.contentResolver,
                     android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
                 ) ?: return false
-                enabled.split(':').any { it.equals(expected, ignoreCase = true) }
+                secure.split(':').any { entry ->
+                    A11yStateLogic.matchesServiceId(
+                        entry, context.packageName, CacheAccessService::class.java.name
+                    )
+                }
             } catch (_: Exception) {
                 false
             }
         }
+
+        /** Enabled-vs-connected state for UI and run gating. */
+        fun state(context: Context): A11yState =
+            A11yStateLogic.of(
+                enabledInSettings = isEnabled(context),
+                serviceConnected = instance != null
+            )
     }
 
     override fun onServiceConnected() {
-        super.onServiceConnected()
+        try {
+            super.onServiceConnected()
+        } catch (_: Exception) {
+        }
         instance = this
-        FileLogger.log("a11y", "service CONNECTED (bound by system)")
-        // NOTE: the event types / flags / notification timeout are declared
-        // statically in accessibility_service_config.xml and are NEVER
-        // changed at runtime. Calling setServiceInfo() at runtime makes the
-        // system unbind (then rebind) the service, which killed automation
-        // on the user's device within a second of every toggle.
-        // The engine ignores events while no run is active, so the static
-        // mask costs nothing when idle.
         try {
             CacheClearEngineHolder.engine?.onServiceRebound()
         } catch (_: Exception) {
@@ -53,13 +88,16 @@ class CacheAccessService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        FileLogger.log("a11y", "service UNBOUND by system — automation will stop working until rebound", level = "WARN")
         if (instance === this) instance = null
         try {
             CacheClearEngineHolder.engine?.onServiceUnbound()
         } catch (_: Exception) {
         }
-        return super.onUnbind(intent)
+        return try {
+            super.onUnbind(intent)
+        } catch (_: Exception) {
+            false
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -67,40 +105,20 @@ class CacheAccessService : AccessibilityService() {
         try {
             CacheClearEngineHolder.engine?.onAccessibilityEvent(event)
         } catch (_: Exception) {
+            // Never let an exception escape into the system: Android
+            // disables accessibility services that crash.
         }
     }
 
     override fun onInterrupt() {
-        FileLogger.log("a11y", "service INTERRUPTED by system", level = "WARN")
-    }
-
-    /**
-     * No-op kept for API compatibility. Event monitoring is configured
-     * statically in accessibility_service_config.xml and never toggled at
-     * runtime: changing AccessibilityService info via setServiceInfo() makes
-     * the system unbind/rebind the service (observed killing automation
-     * within 0.1–0.6 s on the user's vivo). The engine already ignores
-     * events while no run is active.
-     */
-    fun setAggressiveMonitoring(@Suppress("UNUSED_PARAMETER") enabled: Boolean) {
-        // Intentionally does nothing; see above.
-    }
-
-    /**
-     * No-op kept for API compatibility. See [setAggressiveMonitoring].
-     */
-    fun updateEventTypes(@Suppress("UNUSED_PARAMETER") transform: (Int) -> Int) {
-        // Intentionally does nothing; see above.
+        // Nothing to interrupt: clicks are short, discrete actions.
     }
 
     /** Best-effort global BACK press (used to leave Settings after a run). */
     fun pressBack(): Boolean {
         return try {
-            val ok = performGlobalAction(GLOBAL_ACTION_BACK)
-            FileLogger.log("a11y", "GLOBAL_ACTION_BACK dispatched, accepted=$ok")
-            ok
-        } catch (e: Exception) {
-            FileLogger.logException("a11y", "pressBack", e)
+            performGlobalAction(GLOBAL_ACTION_BACK)
+        } catch (_: Exception) {
             false
         }
     }
@@ -110,15 +128,11 @@ class CacheAccessService : AccessibilityService() {
      * A system-bound accessibility service is not subject to the background
      * activity-start restriction the same way a background app is, so this
      * is the reliable way to open the next App info screen mid-run.
+     * Failures propagate to the engine, which treats a failed open as a
+     * retryable timeout for that package.
      */
     fun startActivityForAutomation(intent: Intent) {
-        try {
-            startActivity(intent)
-            FileLogger.log("a11y", "startActivity for automation dispatched: ${intent.data}")
-        } catch (e: Exception) {
-            FileLogger.logException("a11y", "startActivityForAutomation", e)
-            throw e
-        }
+        startActivity(intent)
     }
 }
 

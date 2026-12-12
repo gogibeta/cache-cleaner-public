@@ -42,7 +42,6 @@
     <string name="clean_n_apps">Clean cache for %d apps</string>
     <string name="select_hint">Select apps from the list below to enable this button.</string>
     <string name="cancel_run">Cancel run</string>
-    <string name="run_log">Diagnostics log (%d)</string>
 
     <!-- Result card -->
     <string name="result_1_cleaned">1 app cleaned</string>
@@ -85,12 +84,7 @@
     <string name="privacy_policy_pending">Not published yet</string>
     <string name="privacy_policy_pending_text">The privacy policy has not been published yet, so there is no page to open. This must be added before a Play Store release.</string>
     <string name="version_label">Version</string>
-    <string name="diagnostics_download">Download diagnostics log</string>
-    <string name="diagnostics_share">Share diagnostics log</string>
-    <string name="diagnostics_saved">Saved diagnostics log: %d lines (all sessions)</string>
     <string name="dismiss">Dismiss</string>
-    <string name="expand_log">Expand diagnostics log</string>
-    <string name="collapse_log">Collapse diagnostics log</string>
     <string name="selected_apps">%d selected</string>
     <string name="apps_shown">%d shown</string>
 
@@ -111,5 +105,18 @@
     <string name="notif_done_text">%1$d cleaned • %2$d failed • %3$d skipped • ≈%4$s cache freed</string>
     <string name="notif_accessibility_needed_title">Accessibility service is off</string>
     <string name="notif_accessibility_needed_text">Enable the Cache Cleaner accessibility service, then start the run again.</string>
+    <string name="notif_service_stopped_title">Accessibility service stopped</string>
+    <string name="notif_service_stopped_text">The system stopped the Cache Cleaner accessibility service, so the run ended early. Open Cache Cleaner and tap Re-enable, then run again.</string>
+    <string name="a11y_stopped_title">Accessibility service stopped</string>
+    <string name="a11y_stopped_text">The system stopped the service (common with vivo/OriginOS battery management). Tap Re-enable and turn Cache Cleaner off and on again if it already looks on.</string>
+    <string name="a11y_reenable">Re-enable</string>
+    <string name="setup_a11y_stopped">Accessibility service — enabled, but stopped by the system</string>
+    <string name="setup_battery">Battery unrestricted — so the system does not stop the service</string>
+    <string name="vivo_guidance_title">Keep the service alive (vivo / OriginOS)</string>
+    <string name="vivo_guidance_text">• Battery settings: set Cache Cleaner to Unrestricted / allow background power.
+• Apps → Autostart: allow Cache Cleaner.
+• In Recents, lock Cache Cleaner (swipe down on its card or tap the lock).
+These stop OriginOS from killing the accessibility service between runs.</string>
+    <string name="result_service_lost">The accessibility service stopped during this run, so it ended early. Re-enable it and run again.</string>
     <string name="cancel">Cancel</string>
 </resources>

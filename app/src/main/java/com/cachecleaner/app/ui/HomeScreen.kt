@@ -33,9 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -57,7 +55,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
@@ -90,6 +87,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.cachecleaner.app.AppLinks
 import com.cachecleaner.app.BuildConfig
 import com.cachecleaner.app.R
+import com.cachecleaner.app.accessibility.A11yState
 import com.cachecleaner.app.data.AppEntry
 import com.cachecleaner.app.data.IconCache
 import com.cachecleaner.app.service.RunProgress
@@ -121,14 +119,13 @@ fun HomeScreen(
     val progress by vm.progress.collectAsState()
     val hasUsage by vm.hasUsageAccess.collectAsState()
     val a11y by vm.a11yEnabled.collectAsState()
+    val a11yState by vm.a11yState.collectAsState()
+    val showA11yBanner by vm.showA11yStoppedBanner.collectAsState()
+    val batteryExempt by vm.batteryExempt.collectAsState()
     val a11yConsent by vm.a11yDisclosureAccepted.collectAsState()
     val query by vm.query.collectAsState()
-    val logVersion by vm.logVersion.collectAsState()
     val lastSummary by vm.lastSummary.collectAsState()
-    val toastMsg by vm.toastMsg.collectAsState()
-    val logLineCount by vm.logLines.collectAsState()
     val cacheThreshold by vm.cacheThreshold.collectAsState()
-    var showLog by remember { mutableStateOf(false) }
     var filter by remember { mutableStateOf(AppFilter.ALL) }
     var showA11yDisclosure by remember { mutableStateOf(false) }
     var showPrivacyPending by remember { mutableStateOf(false) }
@@ -144,12 +141,6 @@ fun HomeScreen(
         }
     }
 
-    // One-shot toast for log export results.
-    toastMsg?.let { msg ->
-        android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
-        vm.consumeToast()
-    }
-
     val visible = remember(apps, query, filter) {
         apps.filter { e ->
             (filter == AppFilter.ALL ||
@@ -160,10 +151,6 @@ fun HomeScreen(
                     e.packageName.contains(query, ignoreCase = true))
         }
     }
-    @Suppress("UNUSED_VARIABLE")
-    val logTick = logVersion
-    val logLines = remember(logTick) { vm.logLines() }
-
     Scaffold(
         topBar = {
             TopAppBar(
@@ -217,14 +204,28 @@ fun HomeScreen(
                 item { SectionHeader(stringResource(R.string.section_overview)) }
                 item { CacheCard(totalCache = totalCache, appsWithCache = appsWithCache, hasUsage = hasUsage) }
 
+                // ---- accessibility service stopped banner ----
+                if (showA11yBanner && !running) {
+                    item {
+                        A11yStoppedBanner(
+                            onReEnable = {
+                                if (a11yConsent) openA11ySettings()
+                                else showA11yDisclosure = true
+                            }
+                        )
+                    }
+                }
+
                 // ---- setup checklist ----
-                if (!hasUsage || !a11y) {
+                if (!hasUsage || !a11y || !batteryExempt) {
                     item { SectionHeader(stringResource(R.string.section_setup)) }
                     item {
                         SetupCard(
                             hasUsage = hasUsage,
-                            a11y = a11y,
+                            a11yState = a11yState,
+                            batteryExempt = batteryExempt,
                             onGrantUsage = { vm.openUsageSettings() },
+                            onOpenBattery = { vm.openBatterySettings() },
                             onOpenA11y = {
                                 // Prominent disclosure + explicit agreement
                                 // before sending the user to system Settings.
@@ -282,31 +283,6 @@ fun HomeScreen(
                         ResultCard(
                             summary = lastSummary!!,
                             onDismiss = vm::clearSummary
-                        )
-                    }
-                }
-
-                // ---- diagnostics log ----
-                if (logLines.isNotEmpty() || running) {
-                    item {
-                        LogPanel(
-                            lines = logLines,
-                            expanded = showLog,
-                            onToggle = { showLog = !showLog },
-                            persistentCount = logLineCount,
-                            onDownload = vm::downloadLog,
-                            onShare = {
-                                try {
-                                    vm.shareLogIntent()?.let {
-                                        context.startActivity(
-                                            Intent.createChooser(it, "Share diagnostics log").apply {
-                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            }
-                                        )
-                                    }
-                                } catch (_: Exception) {
-                                }
-                            }
                         )
                     }
                 }
@@ -561,11 +537,48 @@ private fun CacheCard(totalCache: Long, appsWithCache: Int, hasUsage: Boolean) {
 }
 
 @Composable
+private fun A11yStoppedBanner(onReEnable: () -> Unit) {
+    GroupCard {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        ) {
+            Icon(
+                Icons.Filled.Warning,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    stringResource(R.string.a11y_stopped_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    stringResource(R.string.a11y_stopped_text),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            TextButton(onClick = onReEnable, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(stringResource(R.string.a11y_reenable))
+            }
+        }
+    }
+}
+
+@Composable
 private fun SetupCard(
     hasUsage: Boolean,
-    a11y: Boolean,
+    a11yState: A11yState,
+    batteryExempt: Boolean,
     onGrantUsage: () -> Unit,
-    onOpenA11y: () -> Unit
+    onOpenA11y: () -> Unit,
+    onOpenBattery: () -> Unit
 ) {
     GroupCard {
         SetupRow(
@@ -576,11 +589,42 @@ private fun SetupCard(
         )
         GroupDivider()
         SetupRow(
-            done = a11y,
-            text = stringResource(R.string.setup_a11y),
+            done = a11yState == A11yState.CONNECTED,
+            text = stringResource(
+                if (a11yState == A11yState.ENABLED_NOT_CONNECTED) {
+                    R.string.setup_a11y_stopped
+                } else {
+                    R.string.setup_a11y
+                }
+            ),
             actionText = stringResource(R.string.open_settings),
             onAction = onOpenA11y
         )
+        GroupDivider()
+        SetupRow(
+            done = batteryExempt,
+            text = stringResource(R.string.setup_battery),
+            actionText = stringResource(R.string.open_settings),
+            onAction = onOpenBattery
+        )
+        GroupDivider()
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        ) {
+            Text(
+                stringResource(R.string.vivo_guidance_title),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                stringResource(R.string.vivo_guidance_text),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
 
@@ -974,6 +1018,14 @@ private fun ResultCard(summary: RunSummary, onDismiss: () -> Unit) {
                     label = stringResource(R.string.stat_time)
                 )
             }
+            if (summary.serviceLost) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    stringResource(R.string.result_service_lost),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
             if (summary.failed > 0 || summary.skipped > 0) {
                 Spacer(Modifier.height(8.dp))
                 Text(
@@ -1000,93 +1052,6 @@ private fun ResultStat(value: String, label: String) {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-    }
-}
-
-@Composable
-private fun LogPanel(
-    lines: List<String>,
-    expanded: Boolean,
-    onToggle: () -> Unit,
-    persistentCount: Long,
-    onDownload: () -> Unit,
-    onShare: () -> Unit
-) {
-    GroupCard {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 56.dp)
-                .clickable(onClick = onToggle)
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text(
-                    stringResource(R.string.run_log, lines.size),
-                    style = MaterialTheme.typography.bodyLarge
-                )
-                if (persistentCount > 0) {
-                    Text(
-                        stringResource(R.string.diagnostics_saved, persistentCount.toInt()),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            Icon(
-                if (expanded) Icons.Filled.KeyboardArrowUp
-                else Icons.Filled.KeyboardArrowDown,
-                contentDescription = stringResource(
-                    if (expanded) R.string.collapse_log else R.string.expand_log
-                ),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedButton(
-                onClick = onDownload,
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-            ) {
-                Text(stringResource(R.string.diagnostics_download))
-            }
-            OutlinedButton(
-                onClick = onShare,
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-            ) {
-                Text(stringResource(R.string.diagnostics_share))
-            }
-        }
-        Spacer(Modifier.height(12.dp))
-        if (expanded) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .padding(bottom = 16.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .padding(8.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                val tail = lines.takeLast(60)
-                for (line in tail) {
-                    Text(
-                        line,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-        }
     }
 }
 

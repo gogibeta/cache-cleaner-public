@@ -17,7 +17,6 @@ import com.cachecleaner.app.ui.HomeScreen
 import com.cachecleaner.app.ui.HomeViewModel
 import com.cachecleaner.app.ui.CacheCleanerTheme
 import com.cachecleaner.app.ui.WhitelistScreen
-import com.cachecleaner.app.data.FileLogger
 
 class MainActivity : ComponentActivity() {
 
@@ -34,7 +33,6 @@ class MainActivity : ComponentActivity() {
         // rules at targetSdk 36 ignore orientation locks anyway).
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        FileLogger.log("ui", "MainActivity.onCreate")
         if (Build.VERSION.SDK_INT >= 33) {
             val granted = ContextCompat.checkSelfPermission(
                 this, Manifest.permission.POST_NOTIFICATIONS
@@ -60,13 +58,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        FileLogger.log("ui", "MainActivity.onResume")
         // Re-check the accessibility toggle when coming back from Settings.
         // (The ViewModel's monitor loop also refreshes this periodically.)
     }
 
-    override fun onPause() {
-        super.onPause()
-        FileLogger.log("ui", "MainActivity.onPause")
-    }
 }

@@ -11,17 +11,16 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
-import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.cachecleaner.app.MainActivity
 import com.cachecleaner.app.R
 import com.cachecleaner.app.accessibility.CacheClearEngine
 import com.cachecleaner.app.accessibility.CacheClearEngineHolder
+import com.cachecleaner.app.accessibility.A11yState
 import com.cachecleaner.app.accessibility.CacheAccessService
-import com.cachecleaner.app.data.FileLogger
-import com.cachecleaner.app.data.FileLog
 import com.cachecleaner.app.ui.formatBytes
-import com.cachecleaner.app.ui.formatRunMarker
+import com.cachecleaner.app.ui.RunSummary
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -29,7 +28,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
- * Foreground service that hosts a stop run so the automation survives while
+ * Foreground service that hosts a clean run so the automation survives while
  * the Settings app is in the foreground. Shows live progress in its
  * notification and a summary when done.
  */
@@ -40,6 +39,9 @@ class CacheRunnerService : Service() {
         const val ACTION_CANCEL = "com.cachecleaner.app.action.CANCEL"
         const val EXTRA_PACKAGES = "packages"
         const val EXTRA_TURBO = "turbo"
+
+        /** Bounded wait for an enabled-but-not-connected service to bind. */
+        private const val CONNECT_WAIT_MS = 5000L
 
         private const val CHANNEL_ID = "clean_run"
         private const val NOTIF_ID = 1001
@@ -80,7 +82,12 @@ class CacheRunnerService : Service() {
         }
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    // Exception handler: nothing may crash the process — Android disables
+    // the accessibility service when its app crashes.
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Main +
+            CoroutineExceptionHandler { _, _ -> }
+    )
     private var engine: CacheClearEngine? = null
 
     /**
@@ -99,10 +106,6 @@ class CacheRunnerService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        FileLogger.log(
-            "service", "onStartCommand",
-            data = mapOf("action" to (intent?.action ?: "null"))
-        )
         when (intent?.action) {
             ACTION_CANCEL -> {
                 currentRunId++
@@ -119,7 +122,7 @@ class CacheRunnerService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                if (!CacheAccessService.isEnabled(this)) {
+                if (CacheAccessService.state(this) == A11yState.DISABLED) {
                     notifySummary(
                         getString(R.string.notif_accessibility_needed_title),
                         getString(R.string.notif_accessibility_needed_text)
@@ -127,10 +130,12 @@ class CacheRunnerService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                // ENABLED_NOT_CONNECTED falls through: beginRun waits a
+                // bounded time for the bind, then fails gracefully with
+                // the re-enable message instead of a silent dead run.
                 if (CacheClearEngineHolder.engine?.running == true) {
                     // A run is already in flight: never swap its listener
                     // or queue out from under it.
-                    FileLogger.log("service", "start ignored, run already in progress")
                     return START_NOT_STICKY
                 }
                 startAsForeground(getString(R.string.notif_starting))
@@ -145,54 +150,95 @@ class CacheRunnerService : Service() {
             ?: CacheClearEngine(applicationContext).also { CacheClearEngineHolder.engine = it }
         engine = eng
         val runId = ++currentRunId
-        eng.start(packages, turbo, object : CacheClearEngine.Listener {
-            override fun onLog(line: String) {
-                RunLog.append(line)
+        if (CacheAccessService.instance == null) {
+            // Enabled in Settings but not bound yet (system killed it, or
+            // it is still binding after being toggled on). Wait a bounded
+            // time for the bind; if it never comes, fail gracefully with
+            // the re-enable message — never a silent hang.
+            scope.launch {
+                val deadline = System.currentTimeMillis() + CONNECT_WAIT_MS
+                while (CacheAccessService.instance == null &&
+                    System.currentTimeMillis() < deadline
+                ) {
+                    if (runId != currentRunId) return@launch
+                    kotlinx.coroutines.delay(200)
+                }
+                if (runId != currentRunId) return@launch
+                if (CacheAccessService.instance == null) {
+                    RunProgress.clear()
+                    RunCompletion.publish(
+                        RunSummary(
+                            cleaned = 0,
+                            failed = packages.distinct().size,
+                            skipped = 0,
+                            cacheFreedBytes = 0L,
+                            durationMs = 0L,
+                            turbo = turbo,
+                            serviceLost = true
+                        )
+                    )
+                    notifySummary(
+                        getString(R.string.notif_service_stopped_title),
+                        getString(R.string.notif_service_stopped_text)
+                    )
+                    engine = null
+                    stopSelf()
+                    return@launch
+                }
+                startEngine(eng, runId, packages, turbo)
             }
+            return
+        }
+        startEngine(eng, runId, packages, turbo)
+    }
 
+    private fun startEngine(
+        eng: CacheClearEngine,
+        runId: Int,
+        packages: List<String>,
+        turbo: Boolean
+    ) {
+        eng.start(packages, turbo, object : CacheClearEngine.Listener {
             override fun onProgress(done: Int, total: Int, currentPackage: String?) {
                 updateProgress(done, total, currentPackage)
             }
 
             override fun onFinished(result: CacheClearEngine.RunResult) {
                 if (runId != currentRunId) {
-                    FileLogger.log("service", "stale onFinished ignored", data = mapOf("run" to runId.toString()))
                     return
                 }
-                // Run over: drop the progress overlay.
+                // Run over: drop the progress overlay and hand the UI the
+                // structured summary in memory. The UI shows the result
+                // card and refreshes the app list exactly once per run
+                // (keyed by the publication sequence number).
                 RunProgress.clear()
-                scope.launch {
-                    val text = getString(
-                        R.string.notif_done_text,
-                        result.cleaned.size,
-                        result.failed.size,
-                        result.skipped.size,
-                        formatBytes(result.cacheFreedBytes)
+                RunCompletion.publish(
+                    RunSummary(
+                        cleaned = result.cleaned.size,
+                        failed = result.failed.size,
+                        skipped = result.skipped.size,
+                        cacheFreedBytes = result.cacheFreedBytes,
+                        durationMs = result.durationMs,
+                        turbo = turbo,
+                        serviceLost = result.serviceLost
                     )
-                    notifySummary(getString(R.string.notif_done_title), text)
-                    // Machine-readable completion marker for the UI card and
-                    // logcat-based testing (CI emulator run and on-device
-                    // debugging).
-                    RunLog.append(
-                        "[dbg] " + formatRunMarker(
+                )
+                scope.launch {
+                    if (result.serviceLost) {
+                        notifySummary(
+                            getString(R.string.notif_service_stopped_title),
+                            getString(R.string.notif_service_stopped_text)
+                        )
+                    } else {
+                        val text = getString(
+                            R.string.notif_done_text,
                             result.cleaned.size,
                             result.failed.size,
                             result.skipped.size,
-                            result.cacheFreedBytes,
-                            result.durationMs,
-                            turbo
+                            formatBytes(result.cacheFreedBytes)
                         )
-                    )
-                    FileLogger.log(
-                        "service", "run finished",
-                        data = mapOf(
-                            "cleaned" to result.cleaned.size.toString(),
-                            "failed" to result.failed.size.toString(),
-                            "skipped" to result.skipped.size.toString(),
-                            "cache_freed_mb" to (result.cacheFreedBytes / 1_048_576L).toString(),
-                            "duration_s" to (result.durationMs / 1000L).toString()
-                        )
-                    )
+                        notifySummary(getString(R.string.notif_done_title), text)
+                    }
                     // Return the user to the app. After the last OK click we are
                     // sitting on the last App info screen, so without this
                     // the user is left staring at Settings with no success
@@ -223,13 +269,10 @@ class CacheRunnerService : Service() {
                                             Intent.FLAG_ACTIVITY_CLEAR_TOP
                                     )
                                 startActivity(home)
-                                FileLogger.log("service", "returned to MainActivity after run")
-                            } catch (e: Exception) {
-                                FileLogger.logException("service", "return to MainActivity", e)
+                            } catch (_: Exception) {
                             }
                         }
-                    } catch (e: Exception) {
-                        FileLogger.logException("service", "return-to-app", e)
+                    } catch (_: Exception) {
                     }
                     // Keep the summary visible briefly, then stop — unless
                     // a new run started in the meantime (second run right
@@ -382,62 +425,6 @@ class CacheRunnerService : Service() {
     }
 }
 
-/** In-memory ring buffer of the current/last run's log lines for the UI. */
-object RunLog {
-    private const val MAX = 400
-    private val lock = Any()
-    private val lines = ArrayDeque<String>()
-
-    @Volatile
-    var version: Long = 0
-        private set
-
-    /**
-     * Monotonic count of finished-run markers appended. The UI keys its
-     * exactly-once post-run refresh on this instead of marker text (two
-     * runs can produce identical markers).
-     */
-    @Volatile
-    var finishedRunSeq: Long = 0
-        private set
-
-    fun append(line: String) {
-        // Mirror every run-log line (including [dbg] engine diagnostics) to
-        // logcat so `adb logcat` captures the full automation trace.
-        try {
-            Log.d("CacheCleaner", line)
-        } catch (_: Exception) {
-        }
-        // …and to the persistent log.json so the whole history survives
-        // app restarts and can be downloaded from the app.
-        try {
-            FileLogger.log("run", line)
-        } catch (_: Exception) {
-        }
-        // …and to the diag runlog-*.txt file on external files dir
-        // (DIAG builds: the file the tester sends back).
-        try {
-            FileLog.append(line)
-        } catch (_: Exception) {
-        }
-        synchronized(lock) {
-            lines.addLast(line)
-            while (lines.size > MAX) lines.removeFirst()
-            version++
-            if (line.startsWith("[dbg] run finished:")) finishedRunSeq++
-        }
-    }
-
-    fun snapshot(): List<String> = synchronized(lock) { lines.toList() }
-
-    fun clear() {
-        synchronized(lock) {
-            lines.clear()
-            version++
-        }
-    }
-}
-
 /**
  * Notification Cancel action target. A broadcast receiver (unlike
  * startService) can be delivered while the app is backgrounded behind
@@ -445,7 +432,6 @@ object RunLog {
  */
 class CancelRunReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        FileLogger.log("service", "cancel requested from notification")
         CacheRunnerService.cancel(context)
     }
 }

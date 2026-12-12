@@ -1,5 +1,7 @@
 package com.cachecleaner.app
 
+import com.cachecleaner.app.accessibility.A11yState
+import com.cachecleaner.app.accessibility.A11yStateLogic
 import com.cachecleaner.app.accessibility.AttemptGate
 import com.cachecleaner.app.accessibility.AttemptSignal
 import com.cachecleaner.app.accessibility.AutomationPolicy
@@ -12,9 +14,9 @@ import com.cachecleaner.app.data.CacheFreedCalculator
 import com.cachecleaner.app.data.AutoWhitelist
 import com.cachecleaner.app.data.RunningClassifier
 import com.cachecleaner.app.ui.formatBytes
-import com.cachecleaner.app.ui.formatRunMarker
 import com.cachecleaner.app.ui.RunFinishTracker
-import com.cachecleaner.app.ui.parseRunSummary
+import com.cachecleaner.app.service.RunCompletion
+import com.cachecleaner.app.ui.RunSummary
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -23,8 +25,9 @@ import org.junit.Test
 
 /**
  * JVM unit tests for the pure logic in the app:
- * dialog matching, automation policy, retry policy, run-marker
- * round-trips, byte formatting and the automatic safety whitelist.
+ * dialog matching, automation policy, retry policy, the in-memory
+ * run-completion signal, byte formatting and the automatic safety
+ * whitelist.
  */
 class CacheCleanerLogicTest {
 
@@ -317,35 +320,10 @@ class CacheCleanerLogicTest {
         assertEquals(Step.Retry, nextStep(AttemptSignal.SERVICE_LOST, true, true))
     }
 
-    // ---------- run marker ----------
+    // ---------- run completion signal ----------
 
-    @Test
-    fun marker_roundTrip() {
-        val marker = formatRunMarker(3, 1, 2, 5L * 1_048_576L, 42_000L, true)
-        assertTrue(marker.startsWith("run finished: "))
-        val s = parseRunSummary(marker)!!
-        assertEquals(3, s.cleaned)
-        assertEquals(1, s.failed)
-        assertEquals(2, s.skipped)
-        assertEquals(5L * 1_048_576L, s.cacheFreedBytes)
-        assertEquals(42_000L, s.durationMs)
-        assertTrue(s.turbo)
-    }
 
-    @Test
-    fun marker_missingOptionalFields_defaultToZero() {
-        val s = parseRunSummary("run finished: cleaned=2 failed=0 skipped=1")!!
-        assertEquals(2, s.cleaned)
-        assertEquals(0L, s.cacheFreedBytes)
-        assertEquals(0L, s.durationMs)
-        assertFalse(s.turbo)
-    }
 
-    @Test
-    fun marker_malformed_returnsNull() {
-        assertNull(parseRunSummary("hello world"))
-        assertNull(parseRunSummary("run finished: cleaned=x failed=0 skipped=0"))
-    }
 
     // ---------- AppListPolicy: include system apps toggle ----------
 
@@ -472,22 +450,27 @@ class CacheCleanerLogicTest {
         )
     }
 
+
+
     @Test
-    fun marker_exactFreedBytes_notTruncatedToMb() {
-        // Sub-MB frees must not report as 0 in the summary.
-        val marker = formatRunMarker(1, 0, 0, 500_000L, 3_000L, false)
-        val s = parseRunSummary(marker)!!
-        assertEquals(500_000L, s.cacheFreedBytes)
+    fun runCompletion_publishesSummaryWithIncreasingSeq() {
+        val summary = RunSummary(3, 1, 2, 5L * 1_048_576L, 42_000L, true)
+        RunCompletion.publish(summary)
+        val first = RunCompletion.latest.value!!
+        assertEquals(summary, first.summary)
+        // Identical summary published again is a new event (new seq), so
+        // the UI refreshes for the second run too.
+        RunCompletion.publish(summary)
+        val second = RunCompletion.latest.value!!
+        assertEquals(summary, second.summary)
+        assertTrue(second.seq > first.seq)
     }
 
     @Test
-    fun marker_oldFormatWithoutExactBytes_stillParses() {
-        val s = parseRunSummary(
-            "run finished: cleaned=2 failed=0 skipped=1 cache_freed_mb=5 duration_s=9 turbo=true"
-        )!!
-        assertEquals(5L * 1_048_576L, s.cacheFreedBytes)
-        assertEquals(9_000L, s.durationMs)
-        assertTrue(s.turbo)
+    fun runCompletion_exactFreedBytesPreserved() {
+        // Sub-MB frees must not report as 0 in the summary.
+        RunCompletion.publish(RunSummary(1, 0, 0, 500_000L, 3_000L, false))
+        assertEquals(500_000L, RunCompletion.latest.value!!.summary.cacheFreedBytes)
     }
 
     @Test
@@ -496,7 +479,7 @@ class CacheCleanerLogicTest {
         assertFalse(tracker.shouldRefresh(0L))
         assertTrue(tracker.shouldRefresh(1L))
         assertFalse(tracker.shouldRefresh(1L))
-        // Second run, even with identical marker text, has a new sequence.
+        // Second run, even with an identical summary, has a new sequence.
         assertTrue(tracker.shouldRefresh(2L))
         assertFalse(tracker.shouldRefresh(2L))
     }
@@ -592,5 +575,96 @@ class CacheCleanerLogicTest {
         assertEquals("0.0 KB", formatBytes(0L))
         // Never negative.
         assertEquals("0.0 KB", formatBytes(-100L))
+    }
+
+    // ---------- accessibility service state ----------
+
+    @Test
+    fun a11yStateDistinguishesDisabledStoppedAndConnected() {
+        assertEquals(A11yState.DISABLED, A11yStateLogic.of(false, false))
+        assertEquals(
+            A11yState.ENABLED_NOT_CONNECTED,
+            A11yStateLogic.of(true, false)
+        )
+        assertEquals(A11yState.CONNECTED, A11yStateLogic.of(true, true))
+        // A live instance is connected even if a settings list lags.
+        assertEquals(A11yState.CONNECTED, A11yStateLogic.of(false, true))
+    }
+
+    @Test
+    fun stoppedBannerOnlyWhenServiceDied() {
+        // Enabled but not connected: system killed it -> banner.
+        assertTrue(
+            A11yStateLogic.showStoppedBanner(
+                A11yState.ENABLED_NOT_CONNECTED, wasConnectedThisSession = false
+            )
+        )
+        // Was connected, now disabled (system switched it off) -> banner.
+        assertTrue(
+            A11yStateLogic.showStoppedBanner(
+                A11yState.DISABLED, wasConnectedThisSession = true
+            )
+        )
+        // Never enabled: setup checklist only, no banner.
+        assertFalse(
+            A11yStateLogic.showStoppedBanner(
+                A11yState.DISABLED, wasConnectedThisSession = false
+            )
+        )
+        // Healthy: no banner.
+        assertFalse(
+            A11yStateLogic.showStoppedBanner(
+                A11yState.CONNECTED, wasConnectedThisSession = true
+            )
+        )
+    }
+
+    @Test
+    fun serviceIdMatchingHandlesBothForms() {
+        val pkg = "com.cachecleaner.app"
+        val cls = "com.cachecleaner.app.accessibility.CacheAccessService"
+        assertTrue(A11yStateLogic.matchesServiceId("$pkg/$cls", pkg, cls))
+        assertTrue(
+            A11yStateLogic.matchesServiceId(
+                "$pkg/.accessibility.CacheAccessService", pkg, cls
+            )
+        )
+        assertFalse(
+            A11yStateLogic.matchesServiceId(
+                "com.other.app/$cls", pkg, cls
+            )
+        )
+        assertFalse(
+            A11yStateLogic.matchesServiceId(
+                "$pkg/com.other.app.SomeService", pkg, cls
+            )
+        )
+        assertFalse(A11yStateLogic.matchesServiceId("garbage", pkg, cls))
+        assertFalse(A11yStateLogic.matchesServiceId("$pkg/", pkg, cls))
+    }
+
+    // ---------- turbo cadence ----------
+
+    @Test
+    fun turboCadenceIsStrictlyFasterThanNormal() {
+        assertTrue(AutomationPolicy.appInfoPollMs(true) < AutomationPolicy.appInfoPollMs(false))
+        assertTrue(AutomationPolicy.storagePollMs(true) < AutomationPolicy.storagePollMs(false))
+        assertTrue(AutomationPolicy.dialogPollMs(true) < AutomationPolicy.dialogPollMs(false))
+        assertTrue(AutomationPolicy.dialogEarlyExitMs(true) < AutomationPolicy.dialogEarlyExitMs(false))
+        assertTrue(AutomationPolicy.gestureVerifyMs(true) < AutomationPolicy.gestureVerifyMs(false))
+        assertTrue(AutomationPolicy.disabledRecheckMs(true) < AutomationPolicy.disabledRecheckMs(false))
+        assertTrue(AutomationPolicy.clickRetryMs(true) < AutomationPolicy.clickRetryMs(false))
+        // Early exit must land inside the dialog watchdog in both modes,
+        // and gesture verification before the watchdog expires.
+        for (turbo in listOf(true, false)) {
+            assertTrue(
+                AutomationPolicy.dialogEarlyExitMs(turbo) <
+                    AutomationPolicy.dialogWatchdogMs(turbo)
+            )
+            assertTrue(
+                AutomationPolicy.gestureVerifyMs(turbo) <
+                    AutomationPolicy.dialogWatchdogMs(turbo)
+            )
+        }
     }
 }
