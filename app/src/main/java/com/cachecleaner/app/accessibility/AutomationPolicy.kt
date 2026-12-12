@@ -103,7 +103,7 @@ object AutomationPolicy {
     // the intervals between subsequent checks) ----
 
     /** App-info screen poll interval. */
-    fun appInfoPollMs(turbo: Boolean): Long = if (turbo) 100L else 250L
+    fun appInfoPollMs(turbo: Boolean): Long = if (turbo) 60L else 250L
 
     /** Clear-cache button poll interval on the Storage screen. */
     fun storagePollMs(turbo: Boolean): Long = if (turbo) 50L else 100L
@@ -116,7 +116,7 @@ object AutomationPolicy {
      * the Clear-cache button disabled/gone on a recognized screen, the
      * cache is already cleared (a pending dialog leaves it enabled).
      */
-    fun dialogEarlyExitMs(turbo: Boolean): Long = if (turbo) 200L else 300L
+    fun dialogEarlyExitMs(turbo: Boolean): Long = if (turbo) 150L else 300L
 
     /**
      * When to verify the clear click actually landed (vivo true-but-no-op

@@ -580,7 +580,6 @@ class CacheClearEngine(private val appContext: Context) {
     }
 
     private fun openAppDetails(pkg: String, epoch: Int) {
-        android.util.Log.d("CCTime", "open $pkg ${SystemClock.uptimeMillis()}")
         // Flags mirror the reference exactly: NEW_TASK | CLEAR_TOP |
         // EXCLUDE_FROM_RECENTS | NO_HISTORY (1417707520). CLEAR_TOP is
         // essential: without it, consecutive opens for different packages
@@ -864,7 +863,7 @@ class CacheClearEngine(private val appContext: Context) {
         if (stage != Stage.WAIT_APP_INFO || !isCurrentAttempt(epoch)) return
         if (appInfoActionStarted) return
         val storage = findStorageRow(root, eventPkg)
-        val direct = findClearCacheButton(root, eventPkg)
+        val direct = if (storage == null) findClearCacheButton(root, eventPkg) else null
         // Screen recognition: a Settings window event is not automatically
         // this app's App info screen — it can be a loading/transient screen
         // or the previous app's Storage screen (which also has a
@@ -949,7 +948,6 @@ class CacheClearEngine(private val appContext: Context) {
                 // own window-state-changed event drives the next stage.
                 // The storage-open watchdog (below) catches the case where
                 // the click "succeeded" but the screen never appears.
-                android.util.Log.d("CCTime", "storageClick $targetPkg ${SystemClock.uptimeMillis()} scrolls=$scrollTries")
                 storageClickTime = SystemClock.uptimeMillis()
                 storageScreenSeen = false
                 advanceStage(Stage.WAIT_STORAGE)
@@ -1234,7 +1232,6 @@ class CacheClearEngine(private val appContext: Context) {
             // before a slow dialog appeared, leaving it unconfirmed (cache
             // not cleared) and blocking the next package.
             clearCacheClicked = true
-            android.util.Log.d("CCTime", "clearClick $targetPkg ${SystemClock.uptimeMillis()}")
             advanceStage(Stage.WAIT_DIALOG)
             var dialogDeadline =
                 SystemClock.uptimeMillis() + AutomationPolicy.dialogWatchdogMs(turbo)
@@ -1463,7 +1460,6 @@ class CacheClearEngine(private val appContext: Context) {
      * the next package's signal.
      */
     private fun completeAttempt(signal: AttemptSignal, epoch: Int) {
-        android.util.Log.d("CCTime", "done $signal $targetPkg ${SystemClock.uptimeMillis()}")
         if (!attemptGate.isCurrent(epoch)) return
         val s = attemptSignal ?: return
         if (!s.isCompleted) s.complete(signal)
@@ -1544,14 +1540,14 @@ class CacheClearEngine(private val appContext: Context) {
             root.getBoundsInScreen(bounds)
             if (bounds.isEmpty() || bounds.width() < 50 || bounds.height() < 200) return
             val x = bounds.centerX().toFloat()
-            val yFrom = bounds.top + bounds.height() * 0.75f
-            val yTo = bounds.top + bounds.height() * 0.35f
+            val yFrom = bounds.top + bounds.height() * 0.82f
+            val yTo = bounds.top + bounds.height() * 0.22f
             val path = android.graphics.Path().apply {
                 moveTo(x, yFrom)
                 lineTo(x, yTo)
             }
             val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0, 250))
+                .addStroke(GestureDescription.StrokeDescription(path, 0, 320))
                 .build()
             CacheAccessService.instance?.dispatchGesture(gesture, null, null)
         } catch (_: Exception) {
@@ -1939,13 +1935,13 @@ class CacheClearEngine(private val appContext: Context) {
         )
 
         /** Max scroll attempts looking for the Storage row. */
-        private const val MAX_SCROLLS = 12
+        private const val MAX_SCROLLS = 7
 
         /** Minimum spacing between App-info scroll attempts. */
-        private const val SCROLL_INTERVAL_MS = 300L
+        private const val SCROLL_INTERVAL_MS = 350L
 
         /** Sustained App-info evidence before STORAGE_MISSING. */
-        private const val MISSING_EVIDENCE_MS = 2500L
+        private const val MISSING_EVIDENCE_MS = 2200L
 
         /** Cap on node-tree walks on the main thread (ANR guard). */
         private const val MAX_NODES_VISITED = 1500
