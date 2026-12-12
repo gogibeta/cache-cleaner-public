@@ -900,7 +900,12 @@ class CacheClearEngine(private val appContext: Context) {
                 // always returns false and the old code waited out the
                 // whole package timeout, twice, per app. A gesture swipe
                 // moves those lists; counting attempts bounds the wait.
-                if (!tryScrollForward(root)) gestureSwipeUp(root)
+                // Always gesture-swipe: on AOSP SPA App info the
+                // ScrollView reports scrollable and ACTION_SCROLL_FORWARD
+                // returns true but does not move the list (verified on
+                // InstaBox: 14 attempts burned ~4.8 s each), so gating
+                // the swipe on a false return meant it never ran.
+                gestureSwipeUp(root)
                 scrollTries++
                 return
             }
