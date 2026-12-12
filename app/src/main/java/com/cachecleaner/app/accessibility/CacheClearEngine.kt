@@ -871,7 +871,6 @@ class CacheClearEngine(private val appContext: Context) {
         // the Storage row itself, other App-info rows, or the target app's
         // label. Without evidence, wait (events + polling) instead of
         // clicking the wrong screen or failing STORAGE_MISSING at once.
-        android.util.Log.d("CacheCleaner", "appInfo pkg=$targetPkg storage=${storage != null} direct=${direct != null}")
         val evidence = storage != null || hasAppInfoEvidence(root, eventPkg) ||
             targetLabelPresent(root)
         if (!evidence) return
@@ -895,10 +894,15 @@ class CacheClearEngine(private val appContext: Context) {
                 now - lastScrollTimeMs >= SCROLL_INTERVAL_MS
             ) {
                 lastScrollTimeMs = now
-                if (tryScrollForward(root)) {
-                    scrollTries++
-                    return
-                }
+                // Count every attempt: on some Settings screens (AOSP SPA
+                // App info for apps with an "Additional settings" row) no
+                // node reports isScrollable, so ACTION_SCROLL_FORWARD
+                // always returns false and the old code waited out the
+                // whole package timeout, twice, per app. A gesture swipe
+                // moves those lists; counting attempts bounds the wait.
+                if (!tryScrollForward(root)) gestureSwipeUp(root)
+                scrollTries++
+                return
             }
             // Only fail on sustained evidence: App info is recognizably
             // here, we scrolled as far as we can, and the row still does
@@ -1456,7 +1460,6 @@ class CacheClearEngine(private val appContext: Context) {
      * the next package's signal.
      */
     private fun completeAttempt(signal: AttemptSignal, epoch: Int) {
-        android.util.Log.d("CacheCleaner", "complete $signal pkg=$targetPkg stage=$stage scrollTries=$scrollTries")
         if (!attemptGate.isCurrent(epoch)) return
         val s = attemptSignal ?: return
         if (!s.isCompleted) s.complete(signal)
@@ -1524,6 +1527,31 @@ class CacheClearEngine(private val appContext: Context) {
             }
         }
         return false
+    }
+
+    /**
+     * Swipe up over the window as a scroll fallback for lists that do
+     * not expose a scrollable accessibility node. Fire-and-forget: the
+     * poller re-checks for the Storage row after the list settles.
+     */
+    private fun gestureSwipeUp(root: AccessibilityNodeInfo) {
+        try {
+            val bounds = android.graphics.Rect()
+            root.getBoundsInScreen(bounds)
+            if (bounds.isEmpty() || bounds.width() < 50 || bounds.height() < 200) return
+            val x = bounds.centerX().toFloat()
+            val yFrom = bounds.top + bounds.height() * 0.75f
+            val yTo = bounds.top + bounds.height() * 0.35f
+            val path = android.graphics.Path().apply {
+                moveTo(x, yFrom)
+                lineTo(x, yTo)
+            }
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0, 250))
+                .build()
+            CacheAccessService.instance?.dispatchGesture(gesture, null, null)
+        } catch (_: Exception) {
+        }
     }
 
     // -------------------------------------------------------------- node find
